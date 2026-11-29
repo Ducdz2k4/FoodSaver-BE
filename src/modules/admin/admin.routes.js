@@ -9,5 +9,8 @@ router.use(authenticate, authorize('ADMIN', 'SYS_ADMIN'));
 
 router.get('/dashboard', AdminStatsController.getDashboardMetrics);
 router.get('/reports', AdminStatsController.getESGReports);
+router.get('/reports/export', AdminStatsController.exportESGReportsCsv);
+router.get('/settings', AdminStatsController.getSystemSettings);
+router.put('/settings', AdminStatsController.updateSystemSettings);
 
 export const adminStatsRoutes = router;

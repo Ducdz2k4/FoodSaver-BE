@@ -125,5 +125,117 @@ export const AdminStatsService = {
       },
       monthlyBreakdown
     };
+  },
+
+  /**
+   * Lấy cấu hình hệ thống bao gồm tỷ lệ hoa hồng nền tảng (Platform Fee)
+   */
+  async getSystemSettings() {
+    let feeRule = await prisma.feeRule.findFirst({
+      where: { isActive: true },
+      orderBy: { createdAt: 'asc' }
+    });
+
+    if (!feeRule) {
+      feeRule = await prisma.feeRule.create({
+        data: {
+          name: 'Phí dịch vụ nền tảng mặc định',
+          feeType: 'PERCENTAGE',
+          percentage: 10.0,
+          isActive: true
+        }
+      });
+    }
+
+    const metadata = feeRule.metadata || {};
+
+    return {
+      appName: metadata.appName || 'FoodSaver Vietnam',
+      adminEmail: metadata.adminEmail || 'admin@foodsaver.vn',
+      supportHotline: metadata.supportHotline || '1900 6868',
+      platformFeePercentage: Number(feeRule.percentage),
+      minPayoutAmount: metadata.minPayoutAmount || 50000,
+      maintenanceMode: metadata.maintenanceMode || false,
+      updatedAt: feeRule.updatedAt
+    };
+  },
+
+  /**
+   * Cập nhật cấu hình hệ thống và tỷ lệ hoa hồng nền tảng
+   */
+  async updateSystemSettings({ appName, adminEmail, supportHotline, platformFeePercentage, minPayoutAmount, maintenanceMode }) {
+    let feeRule = await prisma.feeRule.findFirst({
+      where: { isActive: true },
+      orderBy: { createdAt: 'asc' }
+    });
+
+    const parsedPercentage = platformFeePercentage !== undefined ? Number(platformFeePercentage) : (feeRule ? Number(feeRule.percentage) : 10.0);
+    const existingMeta = feeRule?.metadata || {};
+
+    const updatedMetadata = {
+      ...existingMeta,
+      ...(appName ? { appName: String(appName).trim() } : {}),
+      ...(adminEmail ? { adminEmail: String(adminEmail).trim() } : {}),
+      ...(supportHotline ? { supportHotline: String(supportHotline).trim() } : {}),
+      ...(minPayoutAmount !== undefined ? { minPayoutAmount: Number(minPayoutAmount) } : {}),
+      ...(maintenanceMode !== undefined ? { maintenanceMode: Boolean(maintenanceMode) } : {})
+    };
+
+    if (feeRule) {
+      feeRule = await prisma.feeRule.update({
+        where: { id: feeRule.id },
+        data: {
+          percentage: parsedPercentage,
+          metadata: updatedMetadata
+        }
+      });
+    } else {
+      feeRule = await prisma.feeRule.create({
+        data: {
+          name: 'Phí dịch vụ nền tảng mặc định',
+          feeType: 'PERCENTAGE',
+          percentage: parsedPercentage,
+          metadata: updatedMetadata,
+          isActive: true
+        }
+      });
+    }
+
+    return {
+      appName: updatedMetadata.appName || 'FoodSaver Vietnam',
+      adminEmail: updatedMetadata.adminEmail || 'admin@foodsaver.vn',
+      supportHotline: updatedMetadata.supportHotline || '1900 6868',
+      platformFeePercentage: Number(feeRule.percentage),
+      minPayoutAmount: updatedMetadata.minPayoutAmount || 50000,
+      maintenanceMode: updatedMetadata.maintenanceMode || false,
+      updatedAt: feeRule.updatedAt
+    };
+  },
+
+  /**
+   * Xuất báo cáo ESG dạng file CSV
+   */
+  async exportESGReportsCsv() {
+    const esg = await this.getESGReports();
+    const rows = [
+      ['Kỳ báo cáo', 'Khối lượng giải cứu (kg)', 'CO2 giảm phát thải (kg CO2e)', 'Cây xanh tương đương', 'Giá trị kinh tế thu hồi (VND)']
+    ];
+
+    for (const item of esg.monthlyBreakdown) {
+      rows.push([
+        item.month,
+        item.kg,
+        item.co2,
+        Math.round(item.co2 / 10),
+        item.saved
+      ]);
+    }
+
+    // Add summary row
+    rows.push([]);
+    rows.push(['TỔNG CỘNG', esg.summary.totalKgRescued, esg.summary.totalCo2Avoided, esg.summary.treesEquivalent, esg.summary.totalSavedMoney]);
+
+    const csvContent = '\uFEFF' + rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+    return csvContent;
   }
 };
