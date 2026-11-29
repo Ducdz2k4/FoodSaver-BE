@@ -6,7 +6,7 @@ export const AuthController = {
   register: asyncHandler(async (req, res) => {
     const result = await AuthService.register(req.body);
     return ApiResponse.created(res, {
-      message: 'Đăng ký tài khoản thành công. Vui lòng xác thực email bằng mã OTP.',
+      message: 'Đăng ký tài khoản thành công',
       data: result
     });
   }),

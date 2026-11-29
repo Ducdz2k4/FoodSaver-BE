@@ -1,18 +1,24 @@
 import { z } from 'zod';
 
+const optionalTrimmedString = z
+  .string()
+  .trim()
+  .optional()
+  .transform((value) => (value && value.length > 0 ? value : undefined));
+
 export const registerSchema = {
   body: z.object({
     fullName: z.string().trim().min(2, 'Họ và tên phải có ít nhất 2 ký tự').max(100),
-    email: z.string().trim().email('Email không đúng định dạng'),
+    email: z.string().trim().toLowerCase().email('Email không đúng định dạng'),
     password: z.string().min(6, 'Mật khẩu phải có ít nhất 6 ký tự'),
-    phone: z.string().trim().optional(),
-    address: z.string().optional()
+    phone: optionalTrimmedString,
+    address: optionalTrimmedString
   })
 };
 
 export const loginSchema = {
   body: z.object({
-    email: z.string().trim().email('Email không đúng định dạng'),
+    email: z.string().trim().toLowerCase().email('Email không đúng định dạng'),
     password: z.string().min(1, 'Mật khẩu không được để trống')
   })
 };

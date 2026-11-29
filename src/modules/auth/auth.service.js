@@ -11,7 +11,8 @@ const googleClient = new OAuth2Client(env.google.clientId);
 
 export const AuthService = {
   async register(data) {
-    const existing = await UserModel.findByEmail(data.email);
+    const normalizedEmail = data.email.trim().toLowerCase();
+    const existing = await UserModel.findByEmail(normalizedEmail);
     if (existing) {
       throw ApiError.conflict('Email này đã được đăng ký trong hệ thống');
     }
@@ -19,17 +20,12 @@ export const AuthService = {
     const hashedPassword = await bcrypt.hash(data.password, 10);
     const createdUser = await UserModel.create({
       ...data,
+      email: normalizedEmail,
       password: hashedPassword,
-      status: 'INACTIVE',
-      emailVerified: false
+      status: 'ACTIVE',
+      emailVerified: false,
+      lastLoginAt: new Date()
     });
-
-    try {
-      await OtpService.sendOtp(createdUser.id, createdUser.email);
-    } catch (error) {
-      await prisma.user.delete({ where: { id: createdUser.id } }).catch(() => {});
-      throw error;
-    }
 
     const tokenPayload = {
       id: createdUser.id,
@@ -40,14 +36,13 @@ export const AuthService = {
     const accessToken = generateAccessToken(tokenPayload);
     const refreshToken = generateRefreshToken(tokenPayload);
 
-    await UserModel.update(createdUser.id, { refreshToken });
+    const user = await UserModel.update(createdUser.id, { refreshToken });
 
     return {
-      user: createdUser,
+      user,
       accessToken,
       refreshToken,
-      expiresIn: env.jwt.expiresIn,
-      requireOtp: true
+      expiresIn: env.jwt.expiresIn
     };
   },
 
