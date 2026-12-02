@@ -2,10 +2,12 @@ name: Backend CI-CD Pipeline
 
 on:
   push:
-    branches: [main, develop, quang-duc]
-  pull_request:
-    branches: [main, develop]
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   IMAGE_NAME: foodsaver-backend
