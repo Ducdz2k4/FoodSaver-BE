@@ -29,19 +29,23 @@ model User {
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 
-  profile        UserProfile?
-  partnerProfile PartnerProfile?
-  orders         Order[]
-  notifications  Notification[]
-  auditLogs      AuditLog[]
-  otpCodes       OtpCode[]
-  favorites      Favorite[]
-  trust          UserTrust?
-  trustEvents    TrustEvent[]
-  chatSessions   ChatSession[]
-  orderReviews   OrderReview[]
-  followedPartners PartnerFollow[]
+  profile           UserProfile?
+  preferences       UserPreference?
+  partnerProfile    PartnerProfile?
+  orders            Order[]
+  notifications     Notification[]
+  auditLogs         AuditLog[]
+  otpCodes          OtpCode[]
+  favorites         Favorite[]
+  trust             UserTrust?
+  trustEvents       TrustEvent[]
+  chatSessions      ChatSession[]
+  orderReviews      OrderReview[]
+  followedPartners  PartnerFollow[]
   foodSafetyReports FoodSafetyReport[]
+  discoveryRequests DiscoveryRequest[]
+  discoveryEvents   DiscoveryEvent[]
+  orderAttributions OrderAttribution[]
 
   @@index([role])
   @@index([status])
@@ -80,4 +84,23 @@ model OtpCode {
 
   @@index([userId])
   @@map("otp_codes")
+}
+
+model UserPreference {
+  id                  String   @id @default(uuid())
+  userId              String   @unique
+  preferredCategories Json?
+  preferVegetarian    Boolean  @default(false)
+  strictVegetarian    Boolean  @default(false)
+  allergens           Json?
+  defaultRadiusKm     Float    @default(3)
+  maxBudgetVnd        Int?
+  travelMode          String   @default("DRIVING") @db.VarChar(20)
+  chatFacts           Json?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_preferences")
 }

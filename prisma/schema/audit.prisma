@@ -4,6 +4,9 @@ model AuditLog {
   action     String   @db.VarChar(100)
   targetType String   @db.VarChar(50)
   targetId   String   @db.VarChar(36)
+  beforeData Json?
+  afterData  Json?
+  reason     String?  @db.Text
   metadata   Json?
   createdAt  DateTime @default(now())
 

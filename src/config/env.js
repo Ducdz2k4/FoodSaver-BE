@@ -41,7 +41,7 @@ export const env = {
   },
   groq: {
     apiKey: process.env.GROQ_API_KEY || '',
-    model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+    model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
     apiUrl: process.env.GROQ_API_URL || 'https://api.groq.com/openai/v1'
   },
   smtp: {

@@ -16,6 +16,7 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "node prisma/seed.js",
     "db:seed:full": "node prisma/seed_full.js",
+    "db:seed:demo": "node prisma/seed_demo.js",
     "db:export": "node prisma/export_database.js",
     "db:studio": "prisma studio"
   },

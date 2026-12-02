@@ -1,0 +1,96 @@
+enum DiscoveryEventType {
+  IMPRESSION
+  CLICK
+  FAST_CLICK
+  DETAIL_VIEW
+  CHECKOUT_START
+}
+
+enum DiscoverySurface {
+  HOME
+  SEARCH
+  MAP
+  CHAT
+  DIRECT
+}
+
+model DiscoveryRequest {
+  id                String           @id @default(uuid())
+  requestId         String           @unique @db.VarChar(64)
+  sessionKey        String           @db.VarChar(128)
+  userId            String?
+  surface           DiscoverySurface @default(SEARCH)
+  variant           String           @default("C_FULL") @db.VarChar(32)
+  rankingVersion    String           @default("v1.0.0") @db.VarChar(32)
+  sortBy            String           @default("FOR_YOU") @db.VarChar(32)
+  areaKey           String?          @db.VarChar(64)
+  lat               Decimal?         @db.Decimal(10, 8)
+  lng               Decimal?         @db.Decimal(11, 8)
+  radiusKm          Float?
+  quantityRequested Int              @default(1)
+  filtersJson       Json?
+  resultCount       Int              @default(0)
+  latencyMs         Int              @default(0)
+  createdAt         DateTime         @default(now())
+
+  user   User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  events DiscoveryEvent[]
+
+  @@index([sessionKey, createdAt])
+  @@index([userId, createdAt])
+  @@index([variant, surface, createdAt])
+  @@map("discovery_requests")
+}
+
+model DiscoveryEvent {
+  id             String             @id @default(uuid())
+  requestId      String             @db.VarChar(64)
+  sessionKey     String             @db.VarChar(128)
+  userId         String?
+  listingId      String
+  rank           Int
+  variant        String             @default("C_FULL") @db.VarChar(32)
+  rankingVersion String             @default("v1.0.0") @db.VarChar(32)
+  surface        DiscoverySurface   @default(SEARCH)
+  eventType      DiscoveryEventType
+  reasonCodes    Json?
+  isPromoted     Boolean            @default(false)
+  visibleMs      Int?
+  eventAt        DateTime           @default(now())
+
+  request DiscoveryRequest? @relation(fields: [requestId], references: [requestId], onDelete: Cascade)
+  user    User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  listing Listing           @relation(fields: [listingId], references: [id], onDelete: Cascade)
+
+  @@index([requestId, listingId, eventType])
+  @@index([sessionKey, listingId, eventType, eventAt])
+  @@index([userId, listingId, eventType, eventAt])
+  @@index([listingId, eventType, eventAt])
+  @@index([variant, surface, eventType, eventAt])
+  @@map("discovery_events")
+}
+
+model OrderAttribution {
+  id             String           @id @default(uuid())
+  orderId        String           @unique
+  userId         String
+  sessionKey     String?          @db.VarChar(128)
+  listingId      String
+  requestId      String?          @db.VarChar(64)
+  clickEventId   String?          @db.VarChar(36)
+  surface        DiscoverySurface @default(DIRECT)
+  variant        String?          @db.VarChar(32)
+  rankingVersion String?          @db.VarChar(32)
+  isPromoted     Boolean          @default(false)
+  isDirect       Boolean          @default(false)
+  attributedAt   DateTime         @default(now())
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listing Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+
+  @@index([requestId])
+  @@index([variant, surface, attributedAt])
+  @@index([listingId])
+  @@map("order_attributions")
+}

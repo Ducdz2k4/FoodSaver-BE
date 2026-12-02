@@ -25,6 +25,7 @@ enum WasteRisk {
 model Listing {
   id              String        @id @default(uuid())
   partnerId       String
+  branchId        String?       @db.VarChar(36)
   title           String        @db.VarChar(150)
   description     String?       @db.Text
   category        FoodCategory  @default(OTHER)
@@ -46,21 +47,47 @@ model Listing {
   urgencyScore    Float?
   wasteRisk       WasteRisk?
 
+  initialQuantity         Int?
+  floorPrice              Decimal?  @db.Decimal(12, 2)
+  discountStep            Decimal?  @db.Decimal(12, 2)
+  isVegetarianVerified    Boolean   @default(false)
+  allergenInfo            Json?
+  pickupTimezone          String    @default("Asia/Ho_Chi_Minh") @db.VarChar(50)
+  pickupScheduleConfirmed Boolean   @default(true)
+  hiddenByAdmin           Boolean   @default(false)
+  safetySuspended         Boolean   @default(false)
+  adminTakedownReasonCode String?   @db.VarChar(64)
+  adminTakedownPublicReason String? @db.Text
+  adminTakedownInternalNote String? @db.Text
+  adminTakedownBy         String?   @db.VarChar(36)
+  adminTakedownAt         DateTime?
+  boostedUntil            DateTime?
+  boostedByProposalId     String?   @db.VarChar(36)
+  version                 Int       @default(1)
+
   metadata        Json?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
-  partner            PartnerProfile         @relation(fields: [partnerId], references: [id], onDelete: Cascade)
-  orders             Order[]
-  favorites          Favorite[]
-  reservations       InventoryReservation[]
-  reviews            OrderReview[]
-  foodSafetyReports  FoodSafetyReport[]
+  partner              PartnerProfile               @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+  branch               PartnerBranch?               @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  orders               Order[]
+  favorites            Favorite[]
+  reservations         InventoryReservation[]
+  reviews              OrderReview[]
+  foodSafetyReports    FoodSafetyReport[]
+  discoveryEvents      DiscoveryEvent[]
+  orderAttributions    OrderAttribution[]
+  rescueProposals      RescueProposal[]
+  shiftSnapshots       ListingShiftSnapshot[]
+  inventoryAdjustments ListingInventoryAdjustment[]
 
   @@index([status])
   @@index([expiryAt])
   @@index([category])
   @@index([partnerId, status])
+  @@index([branchId])
   @@index([geohash])
+  @@index([boostedUntil])
   @@map("listings")
 }

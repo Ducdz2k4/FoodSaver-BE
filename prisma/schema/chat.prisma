@@ -26,3 +26,23 @@ model ChatMessage {
   @@index([sessionId, createdAt])
   @@map("chat_messages")
 }
+
+model ChatTurn {
+  id               String   @id @default(uuid())
+  sessionId        String   @db.VarChar(191)
+  userId           String?  @db.VarChar(191)
+  clientTurnId     String   @db.VarChar(120)
+  intent           String?  @db.VarChar(80)
+  status           String   @default("STREAMING") @db.VarChar(30)
+  finishReason     String?  @db.VarChar(50)
+  content          String   @db.Text
+  richCards        Json?
+  quickSuggestions Json?
+  toolReceipt      Json?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([sessionId, clientTurnId])
+  @@index([userId, updatedAt])
+  @@map("chat_turns")
+}

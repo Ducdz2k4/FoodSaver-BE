@@ -16,7 +16,7 @@ enum EntryType {
 
 model LedgerAccount {
   id          String            @id @default(uuid())
-  code        String            @unique @db.VarChar(50)
+  code        String            @unique @db.VarChar(80)
   type        LedgerAccountType
   partnerId   String?           @db.VarChar(36)
   name        String            @db.VarChar(100)
@@ -37,6 +37,8 @@ model LedgerTransaction {
   transactionNo  String    @unique @db.VarChar(50)
   idempotencyKey String?   @unique @db.VarChar(100)
   orderId        String?   @db.VarChar(36)
+  partnerId      String?   @db.VarChar(36)
+  metadata       Json?
   type           String    @db.VarChar(50)
   amount         Decimal   @db.Decimal(14, 2)
   description    String?   @db.VarChar(255)
@@ -46,6 +48,8 @@ model LedgerTransaction {
 
   @@index([orderId])
   @@index([type])
+  @@index([type, createdAt])
+  @@index([partnerId, createdAt])
   @@map("ledger_transactions")
 }
 
@@ -94,6 +98,7 @@ model PartnerReceivable {
 enum PayoutStatus {
   REQUESTED
   PROCESSING
+  RECONCILING
   COMPLETED
   REJECTED
 }
@@ -105,9 +110,15 @@ model Payout {
   amount            Decimal      @db.Decimal(14, 2)
   bankName          String?      @db.VarChar(100)
   bankAccountNo     String?      @db.VarChar(50)
-  bankAccountName    String?      @db.VarChar(100)
+  bankAccountName   String?      @db.VarChar(100)
   bankReferenceCode String?      @db.VarChar(100)
+  transferEvidence  String?      @db.Text
+  reconcileNote     String?      @db.Text
   status            PayoutStatus @default(REQUESTED)
+  version           Int          @default(1)
+  processedBy       String?      @db.VarChar(36)
+  completedBy       String?      @db.VarChar(36)
+  rejectedBy        String?      @db.VarChar(36)
   idempotencyKey    String?      @unique @db.VarChar(100)
   processedAt       DateTime?
   rejectionReason   String?      @db.Text

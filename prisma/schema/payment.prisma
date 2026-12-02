@@ -26,3 +26,40 @@ model Payment {
   @@index([status])
   @@map("payments")
 }
+
+model BankTransaction {
+  id                String    @id @default(uuid())
+  externalId        String    @unique @db.VarChar(100)
+  direction         String    @db.VarChar(10)
+  amount            Decimal   @db.Decimal(14, 2)
+  content           String    @db.Text
+  senderAccount     String?   @db.VarChar(100)
+  senderBank        String?   @db.VarChar(100)
+  receiverAccount   String?   @db.VarChar(100)
+  receiverBank      String?   @db.VarChar(100)
+  transactionDate   DateTime
+  matchStatus       String    @default("UNMATCHED") @db.VarChar(30)
+  matchedEntityType String?   @db.VarChar(20)
+  matchedEntityId   String?   @db.VarChar(36)
+  candidateIds      Json?
+  reconcileNote     String?   @db.Text
+  syncedAt          DateTime  @default(now())
+  processedAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([direction, transactionDate])
+  @@index([matchStatus])
+  @@map("bank_transactions")
+}
+
+model BankSyncState {
+  id                   String    @id @default("xgate-default") @db.VarChar(50)
+  lastAttemptAt        DateTime?
+  lastSuccessfulSyncAt DateTime?
+  lastError            String?   @db.Text
+  lastSyncedCount      Int       @default(0)
+  updatedAt            DateTime  @updatedAt
+
+  @@map("bank_sync_states")
+}

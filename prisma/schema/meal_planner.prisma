@@ -32,8 +32,48 @@ model MealPlan {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  @@unique([userId, date, slot])
   @@index([userId, date])
   @@map("meal_plans")
+}
+
+model MealPlanProposal {
+  id              String   @id @default(uuid())
+  userId          String?  @db.VarChar(191)
+  sessionId       String   @db.VarChar(191)
+  version         Int      @default(1)
+  startDate       String   @db.VarChar(20)
+  endDate         String   @db.VarChar(20)
+  days            Int      @default(1)
+  people          Int      @default(1)
+  budget          Int      @default(0)
+  actualTotalCost Int      @default(0)
+  slotsData       Json
+  status          String   @default("DRAFT") @db.VarChar(30)
+  receipt         Json?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([userId, sessionId, updatedAt])
+  @@index([sessionId, updatedAt])
+  @@map("meal_plan_proposals")
+}
+
+model MealPlanApplyReceipt {
+  id             String   @id @default(uuid())
+  userId         String   @db.VarChar(191)
+  proposalId     String   @db.VarChar(191)
+  version        Int
+  startDate      String   @db.VarChar(20)
+  endDate        String   @db.VarChar(20)
+  writtenCount   Int      @default(0)
+  keptCount      Int      @default(0)
+  affectedMonths Json
+  createdAt      DateTime @default(now())
+
+  @@unique([proposalId, version])
+  @@index([userId, createdAt])
+  @@map("meal_plan_apply_receipts")
 }
 
 model CommunityPost {

@@ -15,6 +15,9 @@ model FeeRule {
   isActive      Boolean   @default(true)
   effectiveFrom DateTime  @default(now())
   effectiveTo   DateTime?
+  updatedBy     String?   @db.VarChar(36)
+  changeReason  String?   @db.VarChar(255)
+  version       Int       @default(1)
   metadata      Json?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt

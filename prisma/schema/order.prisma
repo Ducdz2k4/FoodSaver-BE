@@ -61,6 +61,7 @@ model Order {
   customerId             String
   quantity               Int               @default(1)
   unitPrice              Decimal           @db.Decimal(12, 2)
+  originalPriceSnapshot  Decimal?          @db.Decimal(12, 2)
   merchandiseTotal       Decimal           @default(0) @db.Decimal(12, 2)
   serviceFee             Decimal           @default(0) @db.Decimal(12, 2)
   serviceFeePercentage   Decimal           @default(10.00) @db.Decimal(5, 2)
@@ -87,10 +88,17 @@ model Order {
   customerConfirmedAt    DateTime?
   handedOverAt           DateTime?
   completedAt            DateTime?
+  walletReleasedAt       DateTime?
+  walletReleaseCheckedAt DateTime?
+  walletReleaseHold      String?           @db.VarChar(100)
   disputedAt             DateTime?
   customerNotes          String?           @db.VarChar(255)
   customerPhone          String?           @db.VarChar(20)
   cancellationReason     String?           @db.VarChar(255)
+  sourceRequestId        String?           @db.VarChar(64)
+  sourceSessionKey       String?           @db.VarChar(128)
+  sourceSurface          String?           @db.VarChar(20)
+  pickupDeadlineWarning  Boolean           @default(false)
   createdAt              DateTime          @default(now())
   updatedAt              DateTime          @updatedAt
 
@@ -104,10 +112,12 @@ model Order {
   review             OrderReview?
   reminders          OrderPickupReminder[]
   foodSafetyReports  FoodSafetyReport[]
+  attribution        OrderAttribution?
 
   @@index([listingId])
   @@index([customerId])
   @@index([status])
+  @@index([status, walletReleasedAt, completedAt])
   @@index([paymentStatus])
   @@index([fulfillmentType])
   @@index([pickupStartAt, pickupEndAt])
@@ -184,8 +194,17 @@ model FoodSafetyReport {
   description     String                @db.Text
   evidenceUrls    Json?
   status          SafetyReportStatus    @default(OPEN)
+  assignedAdminId String?               @db.VarChar(36)
   adminNotes      String?               @db.Text
+  internalNotes   String?               @db.Text
   resolution      String?               @db.Text
+  customerMessage String?               @db.Text
+  partnerNotice   String?               @db.Text
+  temporaryMeasure String?              @db.VarChar(50)
+  notificationStatus String             @default("PENDING") @db.VarChar(30)
+  notificationError String?             @db.Text
+  notifiedAt      DateTime?
+  version         Int                   @default(1)
   resolvedBy      String?               @db.VarChar(36)
   resolvedAt      DateTime?
   createdAt       DateTime              @default(now())

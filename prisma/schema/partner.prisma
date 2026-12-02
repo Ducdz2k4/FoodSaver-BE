@@ -12,6 +12,15 @@ enum VerificationStatus {
   REJECTED
 }
 
+enum VerificationAction {
+  SUBMITTED
+  RESUBMITTED
+  VERIFIED
+  REJECTED
+  SUSPENDED
+  RESTORED
+}
+
 model PartnerProfile {
   id                 String             @id @default(uuid())
   userId             String             @unique
@@ -24,17 +33,31 @@ model PartnerProfile {
   rejectionReason    String?            @db.Text
   verifiedBy         String?            @db.VarChar(36)
   verifiedAt         DateTime?
+  version            Int                @default(1)
+  submittedAt        DateTime           @default(now())
+  lastSubmittedAt    DateTime?
+  resubmissionCount  Int                @default(0)
+  isSuspended        Boolean            @default(false)
+  suspendedReason    String?            @db.Text
+  suspendedScope     String?            @db.VarChar(50)
+  suspendedBy        String?            @db.VarChar(36)
+  suspendedAt        DateTime?
+  canRestoreBy       String?            @db.VarChar(36)
   address            String             @db.VarChar(255)
   lat                Decimal            @db.Decimal(10, 8)
   lng                Decimal            @db.Decimal(11, 8)
   geohash            String             @db.VarChar(12)
   phone              String             @db.VarChar(20)
   isOpen             Boolean            @default(true)
+  timezone           String             @default("Asia/Ho_Chi_Minh") @db.VarChar(50)
+  defaultFloorRatio  Float              @default(0.5)
+  defaultDiscountStep Decimal           @default(5000) @db.Decimal(12, 2)
   metadata           Json?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
   user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branches           PartnerBranch[]
   listings           Listing[]
   wallet             PartnerWallet?
   receivable         PartnerReceivable?
@@ -42,10 +65,57 @@ model PartnerProfile {
   reviews            OrderReview[]
   followers          PartnerFollow[]
   foodSafetyReports  FoodSafetyReport[]
+  rescueProposals    RescueProposal[]
+  shiftSnapshots     ListingShiftSnapshot[]
+  verificationHistory PartnerVerificationHistory[]
 
   @@index([verificationStatus])
+  @@index([isSuspended])
   @@index([geohash])
   @@map("partner_profiles")
+}
+
+model PartnerBranch {
+  id                 String   @id @default(uuid())
+  partnerId          String
+  branchName         String   @db.VarChar(150)
+  phone              String   @db.VarChar(20)
+  address            String   @db.VarChar(255)
+  lat                Decimal  @db.Decimal(10, 8)
+  lng                Decimal  @db.Decimal(11, 8)
+  geohash            String   @db.VarChar(12)
+  businessLicenseUrl String?  @db.VarChar(500)
+  foodSafetyCertUrl  String?  @db.VarChar(500)
+  isHeadquarters     Boolean  @default(false)
+  isOpen             Boolean  @default(true)
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  partner  PartnerProfile @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+  listings Listing[]
+
+  @@index([partnerId])
+  @@index([partnerId, isOpen])
+  @@index([geohash])
+  @@map("partner_branches")
+}
+
+model PartnerVerificationHistory {
+  id                String             @id @default(uuid())
+  partnerId         String
+  version           Int                @default(1)
+  action            VerificationAction
+  actorId           String?            @db.VarChar(36)
+  reason            String?            @db.Text
+  requiredFixFields Json?
+  documentsSnapshot Json?
+  createdAt         DateTime           @default(now())
+
+  partner PartnerProfile @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+
+  @@index([partnerId, createdAt])
+  @@map("partner_verification_history")
 }
 
 model PartnerFollow {
