@@ -15,7 +15,12 @@ import {
 import { notificationRoutes } from '../modules/notifications/notification.routes.js';
 import { favoriteRoutes } from '../modules/favorites/favorite.routes.js';
 import { adminStatsRoutes } from '../modules/admin/admin.routes.js';
+import { adminPartnerPortfolioRoutes } from '../modules/admin/partnerPortfolio.routes.js';
+import { AdminStatsController } from '../modules/admin/admin.controller.js';
+import { adminAnalyticsRoutes } from '../modules/admin/analytics.routes.js';
 import { adminSafetyReportRoutes } from '../modules/safety-reports/safetyReport.routes.js';
+import { discoveryRoutes } from '../modules/discovery/discovery.routes.js';
+import { rescueProposalRoutes } from '../modules/rescue-assistant/rescue.routes.js';
 import { recipeRoutes } from '../modules/recipes/recipe.routes.js';
 import { mealPlanRoutes } from '../modules/meal-plans/mealPlan.routes.js';
 import { communityRoutes } from '../modules/community/community.routes.js';
@@ -31,6 +36,7 @@ const router = Router();
 router.use('/auth', authRoutes);
 router.use('/users', userRoutes);
 router.use('/partners', partnerRoutes);
+router.use('/admin/partners', adminPartnerPortfolioRoutes);
 router.use('/admin/partners', partnerRoutes);
 router.use('/upload', uploadRoutes);
 
@@ -38,6 +44,10 @@ router.use('/upload', uploadRoutes);
 router.use('/listings', listingRoutes);
 router.use('/partner/listings', partnerListingRoutes);
 router.use('/admin/listings', adminListingRoutes);
+
+// Discovery & Ranking routes + Partner Rescue Proposals
+router.use('/discovery', discoveryRoutes);
+router.use('/partner/rescue-proposals', rescueProposalRoutes);
 
 // Order routes (Customer & Partner)
 router.use('/orders', orderRoutes);
@@ -62,8 +72,12 @@ router.use('/community', communityRoutes);
 // AI Chatbot Agent + JEV
 router.use('/chat', chatRoutes);
 
+// Public system config (appName, supportHotline, adminEmail, maintenanceMode, minPayoutAmount)
+router.get('/public/settings', AdminStatsController.getPublicSettings);
+
 // Admin Analytics, ESG Reports, Moderation & Payout Settlement
 router.use('/admin', adminStatsRoutes);
+router.use('/admin/analytics', adminAnalyticsRoutes);
 router.use('/admin/safety-reports', adminSafetyReportRoutes);
 router.use('/admin/payouts', adminPayoutRoutes);
 
