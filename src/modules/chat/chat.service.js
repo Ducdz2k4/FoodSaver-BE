@@ -770,6 +770,15 @@ export async function prepareChatPipeline({
       const isHomeCooking = !norm.includes('quan giao') && !norm.includes('mua ngoai') && !norm.includes('dat ship');
       const excludeAllergens = Array.isArray(context.profile?.allergens) ? context.profile.allergens : [];
 
+      emitStatus(onStatus, {
+        id: 'generate-meal-schedule',
+        phase: 'tool_call',
+        toolName: 'generate_meal_schedule',
+        label: 'Đang lập lịch thực đơn theo ngân sách',
+        detail: `${parsed.days} ngày · ${parsed.people} người${budget > 0 ? ` · ${formatVND(budget)}` : ''}`,
+        status: 'running'
+      });
+
       const schedule = await generateMealSchedule({
         days: parsed.days,
         budget,
@@ -780,6 +789,17 @@ export async function prepareChatPipeline({
         excludeAllergens,
         periodLabel: parsed.periodLabel,
         clock: now
+      });
+
+      emitStatus(onStatus, {
+        id: 'generate-meal-schedule',
+        phase: 'tool_call',
+        toolName: 'generate_meal_schedule',
+        label: 'Lập lịch thực đơn theo ngân sách',
+        detail: schedule.feasible
+          ? `${schedule.days} ngày · Tổng ${formatVND(schedule.actualTotalCost)}`
+          : 'Ngân sách chưa đủ cho số ngày yêu cầu',
+        status: 'done'
       });
 
       if (!schedule.feasible) {
@@ -866,17 +886,17 @@ export async function prepareChatPipeline({
       setSessionState(effectiveSessionId, 'targetDate', schedule.startDate);
 
       const previewDaysText = schedule.schedule
-        .slice(0, 3)
+        .slice(0, 7)
         .map(
           (d) =>
-            `Ngày ${d.day} (${formatDateVN(d.date)}): Sáng ${d.slots.breakfast?.name}, Trưa ${d.slots.lunch?.name}, Tối ${d.slots.dinner?.name} (~${formatVND(d.dayTotalCost)})`
+            `Ngày ${d.day} (${formatDateVN(d.date)}): Sáng ${d.slots.breakfast?.name} (${formatVND(d.slots.breakfast?.cost)}), Trưa ${d.slots.lunch?.name} (${formatVND(d.slots.lunch?.cost)}), Tối ${d.slots.dinner?.name} (${formatVND(d.slots.dinner?.cost)}) — Tổng ngày: ${formatVND(d.dayTotalCost)}`
         )
         .join('\n');
 
       systemDirective = `[JEV Meal Plan Directives]:
-- Đã tạo thực đơn ${schedule.days} ngày cho ${schedule.people} người (từ ${formatDateVN(schedule.startDate)} đến ${formatDateVN(schedule.endDate)}, tổng ước tính ${formatVND(schedule.actualTotalCost)} / ngân sách ${formatVND(schedule.budget)}):
+- Đã tạo thực đơn ${schedule.days} ngày cho ${schedule.people} người (từ ${formatDateVN(schedule.startDate)} đến ${formatDateVN(schedule.endDate)}, tổng chi phí thực tế ${formatVND(schedule.actualTotalCost)} / ngân sách ${formatVND(schedule.budget)}):
 ${previewDaysText}
-- Trình bày ngắn gọn, rõ ràng và hỏi ${userPronoun} có muốn bấm **Áp dụng** hoặc nhắn "áp dụng" để lưu vào Lịch ăn từ ngày ${formatDateVN(schedule.startDate)} không.`;
+- QUY TẮC: Trình bày đúng tên món và đúng số tiền từng bữa / tổng chi phí như dữ liệu hệ thống ở trên (không tự bịa hay chia lại giá). Cuối cùng hỏi ${userPronoun} có muốn bấm **Lưu vào lịch ăn** hoặc nhắn "áp dụng" để lưu vào Lịch ăn từ ngày ${formatDateVN(schedule.startDate)} không.`;
 
       richCards = {
         type: 'schedule_preview',

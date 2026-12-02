@@ -43,8 +43,17 @@ function matchesAllergen(recipe, excludeAllergens = []) {
 
 function classifySlotForRecipe(recipe) {
   const nameNorm = stripVN(recipe.name || '');
+  const catNorm = stripVN(recipe.category || '');
   const tagsNorm = stripVN(Array.isArray(recipe.tags) ? recipe.tags.join(' ') : '');
-  const combined = `${nameNorm} ${tagsNorm}`;
+  const combined = `${nameNorm} ${catNorm} ${tagsNorm}`;
+  if (
+    catNorm === 'an-vat' ||
+    combined.includes('trang mieng') ||
+    combined.includes('trai cay dam') ||
+    combined.includes('che hat sen')
+  ) {
+    return 'snack';
+  }
   if (
     combined.includes('banh mi') ||
     combined.includes('xoi') ||
@@ -625,14 +634,14 @@ export async function generateMealSchedule({
     }
 
     const rawCost = Number(r.cost);
-    const servings = Math.max(1, Number(r.servings || 1));
     const hasReliableCost = Number.isFinite(rawCost) && rawCost > 0;
     if (safeBudget > 0 && !hasReliableCost) {
       // Cannot confirm budget fit when recipe lacks cost
       continue;
     }
 
-    const perPersonCost = hasReliableCost ? Math.round(rawCost / servings) : 0;
+    // Recipe.cost in FoodSaver already represents a 1-person portion estimate (do not divide by servings)
+    const perPersonCost = hasReliableCost ? Math.round(rawCost) : 0;
     const totalSlotCost = perPersonCost * safePeople;
 
     normalizedPool.push({
@@ -662,16 +671,15 @@ export async function generateMealSchedule({
     };
   }
 
-  // Group candidates by slot (fall back to full pool if a slot bucket is empty)
+  // Group candidates by slot; lunch & dinner share savory dishes so tight budgets still stay realistic & varied
   const sortedAll = [...normalizedPool].sort((a, b) => a.cost - b.cost);
+  const breakfastPool = sortedAll.filter((r) => r.slotType === 'breakfast');
+  const savoryPool = sortedAll.filter((r) => r.slotType === 'lunch' || r.slotType === 'dinner');
   const bySlot = {
-    breakfast: sortedAll.filter((r) => r.slotType === 'breakfast'),
-    lunch: sortedAll.filter((r) => r.slotType === 'lunch'),
-    dinner: sortedAll.filter((r) => r.slotType === 'dinner')
+    breakfast: breakfastPool.length > 0 ? breakfastPool : sortedAll,
+    lunch: savoryPool.length > 0 ? savoryPool : sortedAll,
+    dinner: savoryPool.length > 0 ? savoryPool : sortedAll
   };
-  for (const s of ['breakfast', 'lunch', 'dinner']) {
-    if (bySlot[s].length === 0) bySlot[s] = sortedAll;
-  }
 
   const minSlotCost = {
     breakfast: bySlot.breakfast[0].cost,
@@ -697,17 +705,21 @@ export async function generateMealSchedule({
     };
   }
 
-  // Reserve minimum needed for all remaining slots so total never exceeds safeBudget
+  // Reserve minimum needed for all remaining slots so total never exceeds safeBudget,
+  // while picking dishes closest to the per-slot target budget with maximum variety.
   const totalSlotsCount = safeDays * slotsPerDay.length;
   let remainingBudget = safeBudget > 0 ? safeBudget : Infinity;
   let remainingReserve = minRequiredBudget;
+  let remainingSlotsCount = totalSlotsCount;
   let actualTotalCost = 0;
 
   const schedule = [];
   const lastUsedBySlot = { breakfast: null, lunch: null, dinner: null };
+  const usageCounts = new Map();
 
   for (let d = 0; d < safeDays; d++) {
     const daySlots = {};
+    const usedToday = new Set();
     let dayTotalCost = 0;
 
     for (const slotKey of slotsPerDay) {
@@ -721,10 +733,31 @@ export async function generateMealSchedule({
       const affordable = candidates.filter((c) => c.cost <= maxAllowedForThisSlot);
       const poolToPick = affordable.length > 0 ? affordable : [candidates[0]];
 
-      // Prefer variety (avoid repeating previous day's dish if possible) & preferred keywords
-      let chosen = poolToPick.find((c) => c.id !== lastUsedBySlot[slotKey]);
-      if (!chosen) chosen = poolToPick[0];
+      const targetPerSlot =
+        remainingBudget === Infinity
+          ? poolToPick[Math.floor(poolToPick.length / 2)].cost
+          : remainingBudget / Math.max(1, remainingSlotsCount);
+
+      // Rank candidates: avoid duplicates on same day & consecutive days, then match target budget closely
+      const scored = poolToPick
+        .map((c) => {
+          const sameDayPenalty = usedToday.has(c.id) ? 1000000 : 0;
+          const prevSlotPenalty = lastUsedBySlot[slotKey] === c.id ? 250000 : 0;
+          const repeatPenalty = (usageCounts.get(c.id) || 0) * 60000;
+          const slotMatchBonus = c.slotType === slotKey ? -4000 : 0;
+          const budgetDistance = Math.abs(c.cost - targetPerSlot);
+          return {
+            c,
+            score: sameDayPenalty + prevSlotPenalty + repeatPenalty + slotMatchBonus + budgetDistance
+          };
+        })
+        .sort((a, b) => a.score - b.score);
+
+      const chosen = scored[0].c;
       lastUsedBySlot[slotKey] = chosen.id;
+      usedToday.add(chosen.id);
+      usageCounts.set(chosen.id, (usageCounts.get(chosen.id) || 0) + 1);
+      remainingSlotsCount -= 1;
 
       if (remainingBudget !== Infinity) {
         remainingBudget -= chosen.cost;
