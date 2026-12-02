@@ -1,8 +1,9 @@
 ﻿import { env } from '../../config/env.js';
 
 /**
- * Universal Groq LLM Client for FoodSaver
- * Uses qwen/qwen3.8-27b (flash mode: reasoning_effort='none') by default
+ * Universal LLM Client for FoodSaver
+ * Primary: DeepSeek-V4.1-Flash (deepseek-flash)
+ * Fallback: Groq (qwen/qwen3.8-27b)
  */
 
 function isContextLengthErrorText(errText = '') {
@@ -15,20 +16,42 @@ function isContextLengthErrorText(errText = '') {
   );
 }
 
-export async function generateLLMResponseWithMeta({
-  messages = [],
-  systemPrompt = '',
-  maxTokens = 1000,
-  temperature = 0.6,
-  tools = null,
-  toolChoice = null,
-  responseFormat = null,
-  signal = null
-}) {
-  const apiKey = env.groq?.apiKey || process.env.GROQ_API_KEY;
-  const model = env.groq?.model || 'qwen/qwen3.8-27b';
-  const apiUrl = (env.groq?.apiUrl || 'https://api.groq.com/openai/v1') + '/chat/completions';
+function getOrderedProviders() {
+  const providers = [];
+  const dsKey = env.deepseek?.apiKey || process.env.DEEPSEEK_API_KEY;
+  if (dsKey) {
+    providers.push({
+      name: 'deepseek',
+      apiKey: dsKey,
+      model: env.deepseek?.model || process.env.DEEPSEEK_MODEL || 'deepseek-flash',
+      apiUrl: (env.deepseek?.apiUrl || process.env.DEEPSEEK_API_URL || 'https://api.deepseek.com/v1') + '/chat/completions'
+    });
+  }
 
+  const groqKey = env.groq?.apiKey || process.env.GROQ_API_KEY;
+  if (groqKey) {
+    providers.push({
+      name: 'groq',
+      apiKey: groqKey,
+      model: env.groq?.model || process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
+      apiUrl: (env.groq?.apiUrl || process.env.GROQ_API_URL || 'https://api.groq.com/openai/v1') + '/chat/completions'
+    });
+  }
+
+  // Fallback stub if neither key is set (e.g. mocked fetch in unit tests)
+  if (providers.length === 0) {
+    providers.push({
+      name: 'deepseek',
+      apiKey: '',
+      model: 'deepseek-flash',
+      apiUrl: 'https://api.deepseek.com/v1/chat/completions'
+    });
+  }
+
+  return providers;
+}
+
+function buildMessages(systemPrompt, messages) {
   const fullMessages = [];
   if (systemPrompt) {
     fullMessages.push({ role: 'system', content: systemPrompt });
@@ -40,44 +63,85 @@ export async function generateLLMResponseWithMeta({
     if (m.name) msg.name = m.name;
     fullMessages.push(msg);
   }
+  return fullMessages;
+}
+
+function buildProviderPayload(provider, { fullMessages, maxTokens, temperature, tools, toolChoice, responseFormat, stream }) {
+  const isGroq = provider.name === 'groq';
+  const isDeepSeek = provider.name === 'deepseek';
+  const requestedTokens = Number(maxTokens || 1400);
+  const effectiveMaxTokens =
+    isGroq && provider.model.includes('qwen3.8')
+      ? Math.min(Number(maxTokens || 700), 750)
+      : isDeepSeek && requestedTokens >= 1000
+        ? Math.max(requestedTokens, 2400)
+        : requestedTokens;
 
   const payload = {
-    model,
+    model: provider.model,
     messages: fullMessages,
-    max_completion_tokens: maxTokens,
     temperature,
-    ...(model.includes('qwen3.8') ? { reasoning_effort: 'none' } : model.includes('gpt-oss') ? { reasoning_effort: 'low' } : {}),
+    ...(stream ? { stream: true } : {}),
+    ...(isGroq ? { max_completion_tokens: effectiveMaxTokens } : { max_tokens: effectiveMaxTokens }),
+    ...(isGroq && provider.model.includes('qwen3.8') ? { reasoning_effort: 'none' } : {}),
+    ...(isDeepSeek && provider.model.includes('flash') ? { thinking: { type: 'disabled' } } : {}),
     ...(Array.isArray(tools) && tools.length > 0
-      ? { tools, tool_choice: toolChoice || 'auto', disable_tool_validation: true }
+      ? {
+          tools,
+          tool_choice: toolChoice || 'auto',
+          ...(isGroq ? { disable_tool_validation: true } : {})
+        }
       : {}),
     ...(responseFormat ? { response_format: responseFormat } : {})
   };
+  return payload;
+}
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+export async function generateLLMResponseWithMeta({
+  messages = [],
+  systemPrompt = '',
+  maxTokens = 1200,
+  temperature = 0.6,
+  tools = null,
+  toolChoice = null,
+  responseFormat = null,
+  signal = null
+}) {
+  const providers = getOrderedProviders();
+  const fullMessages = buildMessages(systemPrompt, messages);
+  let lastError = null;
+
+  for (let i = 0; i < providers.length; i++) {
+    const provider = providers[i];
+    const payload = buildProviderPayload(provider, {
+      fullMessages,
+      maxTokens,
+      temperature,
+      tools,
+      toolChoice,
+      responseFormat,
+      stream: false
+    });
+
     try {
-      const res = await fetch(apiUrl, {
+      const res = await fetch(provider.apiUrl, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${apiKey}`,
+          Authorization: `Bearer ${provider.apiKey}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload),
         ...(signal ? { signal } : {})
       });
 
-      if (res.status === 429 && attempt === 0) {
-        const retryAfterSec = Number(res.headers.get('retry-after') || 2);
-        const waitMs = Math.min(4000, Math.max(1200, Math.ceil(retryAfterSec * 1000)));
-        console.warn(`[Groq Rate Limit 429] Waiting ${waitMs}ms before retry on ${model}...`);
-        await new Promise(r => setTimeout(r, waitMs));
-        continue;
-      }
-
       if (!res.ok) {
         const errText = await res.text();
-        console.error('[Groq LLM Error]:', res.status, errText);
-        const err = new Error(`Groq LLM failed: ${res.status}`);
-        if (isContextLengthErrorText(errText)) err.isContextLengthError = true;
+        console.error(`[${provider.name} LLM Error]:`, res.status, errText);
+        const err = new Error(`${provider.name} LLM failed: ${res.status}`);
+        if (isContextLengthErrorText(errText)) {
+          err.isContextLengthError = true;
+          throw err;
+        }
         throw err;
       }
 
@@ -86,13 +150,22 @@ export async function generateLLMResponseWithMeta({
       return {
         content: choice?.message?.content?.trim() || '',
         finishReason: choice?.finish_reason || 'stop',
-        toolCalls: Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : []
+        toolCalls: Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [],
+        providerUsed: provider.name,
+        modelUsed: provider.model
       };
     } catch (err) {
-      if (err.isContextLengthError || attempt === 1) throw err;
-      await new Promise(r => setTimeout(r, 1500));
+      lastError = err;
+      if (err.name === 'AbortError' || signal?.aborted || err.isContextLengthError) {
+        throw err;
+      }
+      if (i < providers.length - 1) {
+        console.warn(`[LLM Fallback] ${provider.name} failed (${err.message}), switching to ${providers[i + 1].name}...`);
+      }
     }
   }
+
+  throw lastError || new Error('All LLM providers failed');
 }
 
 export async function generateLLMResponse(opts) {
@@ -104,53 +177,44 @@ export async function streamLLMResponseWithMeta({
   messages = [],
   systemPrompt = '',
   onToken,
-  maxTokens = 1000,
+  maxTokens = 1200,
   temperature = 0.6,
   signal = null
 }) {
-  const apiKey = env.groq?.apiKey || process.env.GROQ_API_KEY;
-  const model = env.groq?.model || 'qwen/qwen3.8-27b';
-  const apiUrl = (env.groq?.apiUrl || 'https://api.groq.com/openai/v1') + '/chat/completions';
+  const providers = getOrderedProviders();
+  const fullMessages = buildMessages(systemPrompt, messages);
+  let lastError = null;
 
-  const fullMessages = [];
-  if (systemPrompt) {
-    fullMessages.push({ role: 'system', content: systemPrompt });
-  }
-  for (const m of messages) {
-    fullMessages.push({ role: m.role || 'user', content: m.content || '' });
-  }
+  for (let i = 0; i < providers.length; i++) {
+    const provider = providers[i];
+    const payload = buildProviderPayload(provider, {
+      fullMessages,
+      maxTokens,
+      temperature,
+      tools: null,
+      toolChoice: null,
+      responseFormat: null,
+      stream: true
+    });
 
-  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(apiUrl, {
+      const res = await fetch(provider.apiUrl, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${apiKey}`,
+          Authorization: `Bearer ${provider.apiKey}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          model,
-          messages: fullMessages,
-          max_completion_tokens: maxTokens,
-          temperature,
-          ...(model.includes('qwen3.8') ? { reasoning_effort: 'none' } : model.includes('gpt-oss') ? { reasoning_effort: 'low' } : {}),
-          stream: true
-        }),
+        body: JSON.stringify(payload),
         ...(signal ? { signal } : {})
       });
 
-      if (res.status === 429 && attempt === 0) {
-        const retryAfterSec = Number(res.headers.get('retry-after') || 2);
-        const waitMs = Math.min(4000, Math.max(1200, Math.ceil(retryAfterSec * 1000)));
-        console.warn(`[Groq Stream Rate Limit 429] Waiting ${waitMs}ms before retry on ${model}...`);
-        await new Promise(r => setTimeout(r, waitMs));
-        continue;
-      }
-
       if (!res.ok) {
         const errText = await res.text();
-        const err = new Error(`Groq Stream failed: ${res.status} ${errText}`);
-        if (isContextLengthErrorText(errText)) err.isContextLengthError = true;
+        const err = new Error(`${provider.name} Stream failed: ${res.status} ${errText}`);
+        if (isContextLengthErrorText(errText)) {
+          err.isContextLengthError = true;
+          throw err;
+        }
         throw err;
       }
 
@@ -212,10 +276,17 @@ export async function streamLLMResponseWithMeta({
         finishReason
       };
     } catch (err) {
-      if (err.name === 'AbortError' || err.isContextLengthError || attempt === 1) throw err;
-      await new Promise(r => setTimeout(r, 1500));
+      lastError = err;
+      if (err.name === 'AbortError' || signal?.aborted || err.isContextLengthError) {
+        throw err;
+      }
+      if (i < providers.length - 1) {
+        console.warn(`[LLM Stream Fallback] ${provider.name} failed (${err.message}), switching to ${providers[i + 1].name}...`);
+      }
     }
   }
+
+  throw lastError || new Error('All LLM stream providers failed');
 }
 
 export async function streamLLMResponse(opts) {

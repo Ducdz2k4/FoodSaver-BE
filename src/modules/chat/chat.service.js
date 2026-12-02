@@ -300,7 +300,12 @@ export async function prepareChatPipeline({
   const existingPurchaseState = getSessionState(effectiveSessionId, 'purchaseState');
   const hasStrictPurchaseModifiers =
     /(\d+\s*(k|nghin|ngan|tr|trieu|d|vnd|phan|suat|hop|nguoi)|duoi\s*\d|toi da\s*\d|chon\s*(mon|the|lua chon)|dat giup|dat luon|chot don|co chac|di ung|noi len|mo rong ban kinh|chap nhan muc|co gi khac)/i.test(norm);
-  const hasGroqKey = Boolean(env.groq?.apiKey || process.env.GROQ_API_KEY);
+  const hasGroqKey = Boolean(
+    env.deepseek?.apiKey ||
+    process.env.DEEPSEEK_API_KEY ||
+    env.groq?.apiKey ||
+    process.env.GROQ_API_KEY
+  );
 
   if (
     isRescuePurchaseQuery(message, Boolean(existingPurchaseState)) &&

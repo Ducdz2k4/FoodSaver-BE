@@ -39,6 +39,11 @@ export const env = {
     apiUrl: process.env.JEV_API_URL || 'https://api.typesafe.ai/v1/systemone',
     model: process.env.JEV_MODEL || 'jev-latest'
   },
+  deepseek: {
+    apiKey: process.env.DEEPSEEK_API_KEY || '',
+    model: process.env.DEEPSEEK_MODEL || 'deepseek-flash',
+    apiUrl: process.env.DEEPSEEK_API_URL || 'https://api.deepseek.com/v1'
+  },
   groq: {
     apiKey: process.env.GROQ_API_KEY || '',
     model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',

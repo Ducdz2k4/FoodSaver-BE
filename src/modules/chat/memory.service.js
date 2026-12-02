@@ -515,7 +515,11 @@ export function detectMemoryCandidatesDeterministic(message) {
  * Uses a short timeout so chat latency remains responsive.
  */
 export async function detectMemoryWithLLMSkill(message, existingProfile = {}) {
-  const apiKey = env.groq?.apiKey || process.env.GROQ_API_KEY;
+  const apiKey =
+    env.deepseek?.apiKey ||
+    process.env.DEEPSEEK_API_KEY ||
+    env.groq?.apiKey ||
+    process.env.GROQ_API_KEY;
   const raw = String(message || '').trim();
   if (!apiKey || raw.length < 10) return [];
 
