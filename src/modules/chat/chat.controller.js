@@ -74,8 +74,8 @@ export const chatController = {
     res.flushHeaders?.();
 
     const streamAbort = new AbortController();
-    req.on('close', () => {
-      if (!res.writableEnded) {
+    res.on('close', () => {
+      if (!res.writableFinished && !res.writableEnded) {
         streamAbort.abort();
       }
     });
