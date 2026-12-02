@@ -30,18 +30,35 @@ export const ledgerController = {
     });
   }),
 
+  getAdminPayoutById: asyncHandler(async (req, res) => {
+    const payout = await LedgerService.getAdminPayoutById(req.params.id);
+    return ApiResponse.success(res, {
+      message: 'Chi tiết yêu cầu rút tiền',
+      data: payout
+    });
+  }),
+
   processPayout: asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const payout = await LedgerService.processPayout(req.user.id, id);
+    const payout = await LedgerService.processPayout(req.user.id, id, req.body || {});
     return ApiResponse.success(res, {
       message: 'Đã chuyển trạng thái yêu cầu rút tiền sang Đang xử lý',
       data: payout
     });
   }),
 
+  reconcilePayout: asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const payout = await LedgerService.markReconcilingPayout(req.user.id, id, req.body || {});
+    return ApiResponse.success(res, {
+      message: 'Đã giữ yêu cầu ở trạng thái Đang đối soát ngân hàng',
+      data: payout
+    });
+  }),
+
   completePayout: asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const payout = await LedgerService.completePayout(req.user.id, id, req.body);
+    const payout = await LedgerService.completePayout(req.user.id, id, req.body || {});
     return ApiResponse.success(res, {
       message: 'Hoàn tất chi trả rút tiền thành công',
       data: payout
@@ -50,7 +67,7 @@ export const ledgerController = {
 
   rejectPayout: asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const payout = await LedgerService.rejectPayout(req.user.id, id, req.body);
+    const payout = await LedgerService.rejectPayout(req.user.id, id, req.body || {});
     return ApiResponse.success(res, {
       message: 'Đã từ chối yêu cầu rút tiền và hoàn tiền vào ví đối tác',
       data: payout

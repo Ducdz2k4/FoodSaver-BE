@@ -1,5 +1,16 @@
+import { createHash } from 'node:crypto';
+import { Prisma } from '@prisma/client';
+import { COD_OFFSET, WALLET_RELEASE, WALLET_RELEASE_DELAY_MS, FINANCE_TX_OPTIONS, lockPartnerWallet, readPartnerWallet, OPEN_PAYOUTS, OPEN_SAFETY_REPORT_STATUSES, WALLET_RELEASE_ORDER_STATUSES, WALLET_RELEASE_PAYMENT_METHODS } from './partnerWalletPolicy.js';
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
+import { AdminStatsService } from '../admin/admin.service.js';
+
+function maskBankAccount(accountNo) {
+  if (!accountNo) return '';
+  const str = String(accountNo).trim();
+  if (str.length <= 4) return '****';
+  return `${'*'.repeat(Math.max(4, str.length - 4))}${str.slice(-4)}`;
+}
 
 export const LedgerService = {
   /**
@@ -33,7 +44,10 @@ export const LedgerService = {
   async createDoubleEntryTransaction(tx, {
     transactionNo,
     idempotencyKey,
+    requireNew = false,
     orderId,
+    partnerId,
+    metadata,
     type,
     amount,
     description,
@@ -46,6 +60,7 @@ export const LedgerService = {
         include: { entries: { include: { account: true } } }
       });
       if (existing) {
+        if (requireNew) throw ApiError.conflict('Mã ngân hàng đã được sử dụng để hoàn tất một yêu cầu rút khác.');
         return existing;
       }
     }
@@ -77,6 +92,8 @@ export const LedgerService = {
         transactionNo: transactionNo || `LTX_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
         idempotencyKey: idempotencyKey || null,
         orderId: orderId || null,
+        partnerId: partnerId || null,
+        ...(metadata ? { metadata } : {}),
         type,
         amount: totalDebit,
         description: description || ''
@@ -174,6 +191,7 @@ export const LedgerService = {
    */
   async recordOrderSettlement({ orderId, partnerId, merchandiseTotal, serviceFee, shippingFee = 0, discountAmount = 0, idempotencyKey }, transactionClient) {
     const execute = async (tx) => {
+      await lockPartnerWallet(tx, partnerId);
       const key = idempotencyKey || `settle_${orderId}`;
       const existing = await tx.ledgerTransaction.findUnique({ where: { idempotencyKey: key } });
       if (existing) return existing;
@@ -213,6 +231,7 @@ export const LedgerService = {
       const ledgerTx = await this.createDoubleEntryTransaction(tx, {
         idempotencyKey: idempotencyKey || `settle_${orderId}`,
         orderId,
+        partnerId,
         type: 'ORDER_SETTLEMENT',
         amount: totalEscrowRelease,
         description: `Đối soát hoàn thành đơn ONLINE #${orderId}`,
@@ -238,46 +257,121 @@ export const LedgerService = {
   },
 
   /**
-   * Chuyển số dư từ Pending sang Available sau dispute window
+   * The caller holds the partner lock, including when this runs in an order transaction.
    */
-  async releasePendingToAvailable(partnerId, amount, idempotencyKey) {
-    return prisma.$transaction(async (tx) => {
-      const amt = Number(amount);
-      const entries = [
-        {
-          accountCode: `partner_pending:${partnerId}`,
-          accountType: 'PARTNER_PENDING',
-          partnerId,
-          entryType: 'DEBIT',
-          amount: amt
-        },
-        {
-          accountCode: `partner_wallet:${partnerId}`,
-          accountType: 'PARTNER_WALLET',
-          partnerId,
-          entryType: 'CREDIT',
-          amount: amt
-        }
-      ];
+  async offsetPartnerCodDebt(tx, partnerId, sourceKey, sourceOrderId) {
+    if (!(await AdminStatsService.getEffectivePolicy(tx)).partnerWalletAutomation) return null;
+    const state = await readPartnerWallet(tx, partnerId);
+    if (state.offset.isZero()) return null;
 
-      const ledgerTx = await this.createDoubleEntryTransaction(tx, {
-        idempotencyKey,
-        type: 'RELEASE_PENDING_TO_AVAILABLE',
-        amount: amt,
-        description: `Chuyển số dư khả dụng cho đối tác ${partnerId}`,
-        entries
-      });
+    const key = `cod_offset_${createHash('sha256').update(sourceKey).digest('hex')}`;
+    if (await tx.ledgerTransaction.findUnique({ where: { idempotencyKey: key }, select: { id: true } })) return null;
 
-      await tx.partnerWallet.update({
-        where: { partnerId },
-        data: {
-          pendingBalance: { decrement: amt },
-          availableBalance: { increment: amt }
-        }
-      });
-
-      return ledgerTx;
+    const debtAfter = state.debt.minus(state.offset);
+    const availableAfter = state.available.minus(state.offset);
+    const ledger = await this.createDoubleEntryTransaction(tx, {
+      idempotencyKey: key, partnerId, orderId: sourceOrderId, type: COD_OFFSET,
+      metadata: {
+        sourceKey,
+        availableBefore: state.available.toFixed(), availableAfter: availableAfter.toFixed(),
+        debtBefore: state.debt.toFixed(), debtAfter: debtAfter.toFixed()
+      },
+      description: 'Cấn phí đơn COD từ ví khả dụng',
+      entries: [
+        { accountCode: state.codes.available, accountType: 'PARTNER_WALLET', partnerId, entryType: 'DEBIT', amount: state.offset },
+        { accountCode: state.codes.receivable, accountType: 'PARTNER_RECEIVABLE', partnerId, entryType: 'CREDIT', amount: state.offset }
+      ]
     });
+
+    await tx.partnerWallet.update({ where: { partnerId }, data: { availableBalance: availableAfter } });
+    await tx.partnerReceivable.update({
+      where: { partnerId },
+      data: { debtBalance: debtAfter, isSuspended: debtAfter.gte(state.partner.receivable.debtLimit) }
+    });
+    await tx.notification.create({ data: {
+      userId: state.partner.userId,
+      type: 'SYSTEM',
+      title: 'Đã cấn phí COD từ ví khả dụng',
+      message: `Đã cấn ${state.offset.toNumber().toLocaleString('vi-VN')}đ. Nợ còn lại ${debtAfter.toNumber().toLocaleString('vi-VN')}đ, ví khả dụng ${availableAfter.toNumber().toLocaleString('vi-VN')}đ.`,
+      payload: { actionUrl: '/partner/dashboard', transactionNo: ledger.transactionNo }
+    } });
+    return ledger;
+  },
+
+  async releaseEligiblePartnerOrder(orderId, now = new Date()) {
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        include: {
+          listing: { select: { partnerId: true } },
+          foodSafetyReports: { where: { status: { in: OPEN_SAFETY_REPORT_STATUSES } }, select: { id: true }, take: 1 }
+        }
+      });
+      if (!order || order.walletReleasedAt || !WALLET_RELEASE_ORDER_STATUSES.includes(order.status) || order.paymentStatus !== 'PAID' ||
+          !WALLET_RELEASE_PAYMENT_METHODS.includes(order.paymentMethod) || !order.completedAt ||
+          now.getTime() - order.completedAt.getTime() < WALLET_RELEASE_DELAY_MS) return null;
+      const partnerId = order.listing.partnerId;
+      await lockPartnerWallet(tx, partnerId);
+      if (!(await AdminStatsService.getEffectivePolicy(tx)).partnerWalletAutomation) return null;
+      const hold = (reason) => tx.order.update({
+        where: { id: orderId },
+        data: { walletReleaseCheckedAt: now, walletReleaseHold: reason },
+        select: { id: true }
+      }).then(() => null);
+
+      if (order.foodSafetyReports.length) return hold('OPEN_SAFETY_REPORT');
+      const [settlements, released, refunds] = await Promise.all([
+        tx.ledgerTransaction.findMany({
+          where: { orderId, type: 'ORDER_SETTLEMENT' }, take: 2,
+          include: { entries: { where: { entryType: 'CREDIT', account: { type: 'PARTNER_PENDING', partnerId } } } }
+        }),
+        tx.ledgerTransaction.findFirst({ where: { orderId, type: WALLET_RELEASE } }),
+        tx.ledgerTransaction.groupBy({
+          by: ['type'], where: { orderId, type: { in: ['REFUND_TRANSACTION', 'REFUND_PAID'] } },
+          _sum: { amount: true }
+        })
+      ]);
+      if (released) {
+        await tx.order.update({ where: { id: orderId }, data: { walletReleasedAt: released.createdAt, walletReleaseHold: null } });
+        return released;
+      }
+      const refundBooked = refunds.find((row) => row.type === 'REFUND_TRANSACTION')?._sum.amount ?? 0;
+      const refundPaid = refunds.find((row) => row.type === 'REFUND_PAID')?._sum.amount ?? 0;
+      // A prior refund needs reconciliation before the original settlement credit is released.
+      if (Number(refundBooked) > 0 || Number(refundPaid) > 0) return hold('REFUND_RECONCILIATION');
+      if (settlements.length !== 1) return hold('MISSING_OR_DUPLICATE_SETTLEMENT');
+      const [settlement] = settlements;
+      const state = await readPartnerWallet(tx, partnerId);
+      const legacyRelease = await tx.ledgerEntry.findFirst({
+        where: {
+          entryType: 'DEBIT', account: { code: state.codes.pending },
+          transaction: { type: WALLET_RELEASE, orderId: null, createdAt: { gte: settlement.createdAt } }
+        },
+        select: { id: true }
+      });
+      if (legacyRelease) return hold('LEGACY_RELEASE_UNALLOCATED');
+
+      const amount = settlement.entries.reduce((sum, entry) => sum.plus(entry.amount), new Prisma.Decimal(0));
+      if (!state.pendingMatches || !state.walletMatches || !state.debtMatches || state.pending.lt(amount)) {
+        return hold('WALLET_LEDGER_MISMATCH');
+      }
+      if (settlement.entries.length !== 1) return hold('MISSING_PARTNER_CREDIT');
+      const ledger = await this.createDoubleEntryTransaction(tx, {
+        idempotencyKey: `release_order_${orderId}`, orderId, partnerId, type: WALLET_RELEASE,
+        description: `Giải phóng tiền đơn ${order.orderNumber}`,
+        entries: [
+          { accountCode: state.codes.pending, accountType: 'PARTNER_PENDING', partnerId, entryType: 'DEBIT', amount },
+          { accountCode: state.codes.available, accountType: 'PARTNER_WALLET', partnerId, entryType: 'CREDIT', amount }
+        ]
+      });
+      await tx.partnerWallet.update({
+        where: { partnerId }, data: { pendingBalance: { decrement: amount }, availableBalance: { increment: amount } }
+      });
+      await tx.order.update({ where: { id: orderId }, data: { walletReleasedAt: now, walletReleaseHold: null } });
+      await this.offsetPartnerCodDebt(tx, partnerId, ledger.id, orderId);
+      return ledger;
+    }, FINANCE_TX_OPTIONS);
   },
 
   /**
@@ -289,6 +383,7 @@ export const LedgerService = {
    */
   async recordCashReceivableBooking({ orderId, partnerId, merchandiseTotal, serviceFee, idempotencyKey }, transactionClient) {
     const execute = async (tx) => {
+      await lockPartnerWallet(tx, partnerId);
       const key = idempotencyKey || `cash_fee_${orderId}`;
       const existing = await tx.ledgerTransaction.findUnique({ where: { idempotencyKey: key } });
       if (existing) return existing;
@@ -315,6 +410,7 @@ export const LedgerService = {
       const ledgerTx = await this.createDoubleEntryTransaction(tx, {
         idempotencyKey: idempotencyKey || `cash_fee_${orderId}`,
         orderId,
+        partnerId,
         type: 'CASH_RECEIVABLE_BOOKING',
         amount: fee,
         description: `Ghi nhận nợ phí dịch vụ đơn tiền mặt #${orderId}`,
@@ -334,14 +430,11 @@ export const LedgerService = {
         }
       });
 
-      // Kiểm tra xem có vượt hạn mức nợ nần không
-      if (Number(rec.debtBalance) >= Number(rec.debtLimit)) {
-        await tx.partnerReceivable.update({
-          where: { partnerId },
-          data: { isSuspended: true }
-        });
+      const suspended = rec.debtBalance.gte(rec.debtLimit);
+      if (rec.isSuspended !== suspended) {
+        await tx.partnerReceivable.update({ where: { partnerId }, data: { isSuspended: suspended } });
       }
-
+      await this.offsetPartnerCodDebt(tx, partnerId, ledgerTx.id, orderId);
       return ledgerTx;
     };
     return transactionClient ? execute(transactionClient) : prisma.$transaction(execute);
@@ -393,41 +486,64 @@ export const LedgerService = {
   async requestPayout(userId, { amount, bankName, bankAccountNo, bankAccountName, idempotencyKey }) {
     const partner = await prisma.partnerProfile.findUnique({
       where: { userId },
-      include: { wallet: true, receivable: true }
+      include: {
+        user: { select: { status: true } },
+        wallet: true,
+        receivable: true
+      }
     });
 
     if (!partner) {
       throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
     }
+    if (partner.user?.status !== 'ACTIVE') {
+      throw ApiError.forbidden('Tài khoản đang bị khóa hoặc tạm ngừng');
+    }
 
     const amt = Number(amount);
-    if (amt <= 0) {
+    if (!Number.isFinite(amt) || amt <= 0) {
       throw ApiError.badRequest('Số tiền rút phải lớn hơn 0');
     }
 
-    const minPayout = 50000;
+    const policy = await AdminStatsService.getEffectivePolicy();
+    const minPayout = Number(policy.minPayoutAmount || 50000);
     if (amt < minPayout) {
-      throw ApiError.badRequest(`Số tiền rút tối thiểu là ${minPayout.toLocaleString('vi-VN')}đ`);
+      throw ApiError.badRequest(`Số tiền rút tối thiểu là ${minPayout.toLocaleString('vi-VN')}đ theo chính sách hiện hành`);
     }
 
-    return prisma.$transaction(async (tx) => {
-      const wallet = await tx.partnerWallet.findUnique({
-        where: { partnerId: partner.id }
-      });
+    if (!bankAccountNo || !String(bankAccountNo).trim() || !bankAccountName || !String(bankAccountName).trim()) {
+      throw ApiError.badRequest('Vui lòng cung cấp đầy đủ số tài khoản và tên chủ tài khoản ngân hàng');
+    }
 
-      if (!wallet || Number(wallet.availableBalance) < amt) {
-        throw ApiError.badRequest(
-          `Số dư khả dụng không đủ (Hiện có: ${(wallet?.availableBalance || 0).toLocaleString('vi-VN')}đ)`
-        );
+    const outcome = await prisma.$transaction(async (tx) => {
+      await lockPartnerWallet(tx, partner.id);
+      if (idempotencyKey) {
+        const existingPayout = await tx.payout.findUnique({ where: { idempotencyKey } });
+        if (existingPayout) {
+          if (existingPayout.partnerId !== partner.id) throw ApiError.conflict('Mã yêu cầu đã được sử dụng.');
+          return { payout: existingPayout };
+        }
+      }
+      if ((await AdminStatsService.getEffectivePolicy(tx)).partnerWalletAutomation) {
+        const state = await readPartnerWallet(tx, partner.id);
+        if (!state.walletMatches || !state.pendingMatches || !state.debtMatches) return { error: 'Ví hoặc công nợ đang cần đối soát.' };
+        await this.offsetPartnerCodDebt(tx, partner.id, `before_payout_${partner.id}_${new Date().toISOString()}`);
       }
 
-      // Trừ số dư khả dụng
-      await tx.partnerWallet.update({
-        where: { partnerId: partner.id },
+      const deducted = await tx.partnerWallet.updateMany({
+        where: {
+          partnerId: partner.id,
+          availableBalance: { gte: amt }
+        },
         data: {
           availableBalance: { decrement: amt }
         }
       });
+
+      if (deducted.count !== 1) {
+        const wallet = await tx.partnerWallet.findUnique({ where: { partnerId: partner.id } });
+        return { error: `Số dư khả dụng không đủ sau đối soát (Hiện có: ${Number(wallet?.availableBalance || 0).toLocaleString('vi-VN')}đ)` };
+      }
 
       // Tạo Ledger Transaction:
       // Dr partner_wallet:  [amount]
@@ -451,6 +567,7 @@ export const LedgerService = {
 
       await this.createDoubleEntryTransaction(tx, {
         idempotencyKey: idempotencyKey || `payout_${Date.now()}_${partner.id}`,
+        partnerId: partner.id,
         type: 'PAYOUT_REQUEST',
         amount: amt,
         description: `Yêu cầu rút tiền đối tác ${partner.businessName}`,
@@ -462,63 +579,89 @@ export const LedgerService = {
           payoutNumber: `PO${Date.now().toString().slice(-8)}`,
           partnerId: partner.id,
           amount: amt,
-          bankName,
-          bankAccountNo,
-          bankAccountName,
+          bankName: bankName || 'Ngân hàng',
+          bankAccountNo: String(bankAccountNo).trim(),
+          bankAccountName: String(bankAccountName).trim().toUpperCase(),
           status: 'REQUESTED',
+          version: 1,
           idempotencyKey: idempotencyKey || null
         }
       });
 
-      return payout;
-    });
+      return { payout };
+    }, FINANCE_TX_OPTIONS);
+    if (outcome.error) throw ApiError.badRequest(outcome.error);
+    return outcome.payout;
   },
 
   /**
-   * Lấy tổng quan tài chính minh bạch cho Đối tác
+   * Lấy tổng quan tài chính minh bạch cho Đối tác (đồng nhất minPayoutAmount & trạng thái payout)
    */
   async getPartnerFinancialSummary(userId) {
-    const partner = await prisma.partnerProfile.findUnique({
-      where: { userId },
-      include: {
-        wallet: true,
-        receivable: true,
-        payouts: { orderBy: { createdAt: 'desc' }, take: 10 }
-      }
-    });
+    const [partner, policy] = await Promise.all([
+      prisma.partnerProfile.findUnique({
+        where: { userId },
+        include: {
+          wallet: true,
+          receivable: true,
+          payouts: { orderBy: { createdAt: 'desc' }, take: 15 }
+        }
+      }),
+      AdminStatsService.getEffectivePolicy()
+    ]);
 
     if (!partner) {
       throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
     }
 
+    const offsets = await prisma.ledgerTransaction.findMany({
+      where: { partnerId: partner.id, type: COD_OFFSET },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 15
+    });
     const wallet = partner.wallet || { availableBalance: 0, pendingBalance: 0 };
     const receivable = partner.receivable || { debtBalance: 0, debtLimit: 500000, isSuspended: false };
 
     return {
       partnerId: partner.id,
       businessName: partner.businessName,
+      isStoreSuspended: Boolean(partner.isSuspended),
+      suspendedReason: partner.suspendedReason || null,
+      minPayoutAmount: Number(policy.minPayoutAmount || 50000),
       availableBalance: Number(wallet.availableBalance || 0),
       pendingBalance: Number(wallet.pendingBalance || 0),
       cashDebtBalance: Number(receivable.debtBalance || 0),
+      partnerWalletAutomation: policy.partnerWalletAutomation,
+      recentCodOffsets: offsets.map((row) => ({
+        id: row.id, transactionNo: row.transactionNo, amount: Number(row.amount),
+        availableAfter: Number(row.metadata?.availableAfter ?? 0), debtAfter: Number(row.metadata?.debtAfter ?? 0),
+        createdAt: row.createdAt
+      })),
       debtLimit: Number(receivable.debtLimit || 500000),
       isSuspended: !!receivable.isSuspended,
-      canAcceptCashOrders: Number(receivable.debtBalance || 0) < Number(receivable.debtLimit || 500000),
-      recentPayouts: (partner.payouts || []).map(p => ({
+      canAcceptCashOrders: Number(receivable.debtBalance || 0) < Number(receivable.debtLimit || 500000) &&
+        !(partner.isSuspended && ['ALL_SALES','CASH_ORDERS'].includes(partner.suspendedScope || 'ALL_SALES')),
+      recentPayouts: (partner.payouts || []).map((p) => ({
         id: p.id,
         payoutNumber: p.payoutNumber,
         amount: Number(p.amount),
+        bankName: p.bankName,
+        bankAccountNoMasked: maskBankAccount(p.bankAccountNo),
+        bankReferenceCode: p.bankReferenceCode || null,
+        rejectionReason: p.rejectionReason || null,
+        reconcileNote: p.reconcileNote || null,
         status: p.status,
+        processedAt: p.processedAt ? p.processedAt.toISOString() : null,
         createdAt: p.createdAt.toISOString()
       }))
     };
   },
 
   /**
-   * ADMIN: Lấy danh sách yêu cầu rút tiền với bộ lọc trạng thái và phân trang
+   * ADMIN: Lấy danh sách yêu cầu rút tiền (che bớt STK ở danh sách, thống kê toàn cục)
    */
-  async getAdminPayouts({ status, page = 1, limit = 10, search = '' }) {
+  async getAdminPayouts({ status, page = 1, limit = 15, search = '' }) {
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 10));
+    const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 15));
     const skip = (pageNum - 1) * limitNum;
 
     const where = {};
@@ -531,11 +674,21 @@ export const LedgerService = {
         { payoutNumber: { contains: q } },
         { bankAccountNo: { contains: q } },
         { bankAccountName: { contains: q } },
+        { bankReferenceCode: { contains: q } },
         { partner: { businessName: { contains: q } } }
       ];
     }
 
-    const [total, items] = await Promise.all([
+    const [
+      total,
+      items,
+      globalTotal,
+      requestedCount,
+      processingCount,
+      reconcilingCount,
+      completedCount,
+      rejectedCount
+    ] = await Promise.all([
       prisma.payout.count({ where }),
       prisma.payout.findMany({
         where,
@@ -548,6 +701,7 @@ export const LedgerService = {
               phone: true,
               businessType: true,
               address: true,
+              isSuspended: true,
               user: {
                 select: {
                   id: true,
@@ -561,20 +715,30 @@ export const LedgerService = {
         orderBy: { createdAt: 'desc' },
         skip,
         take: limitNum
-      })
+      }),
+      prisma.payout.count(),
+      prisma.payout.count({ where: { status: 'REQUESTED' } }),
+      prisma.payout.count({ where: { status: 'PROCESSING' } }),
+      prisma.payout.count({ where: { status: 'RECONCILING' } }),
+      prisma.payout.count({ where: { status: 'COMPLETED' } }),
+      prisma.payout.count({ where: { status: 'REJECTED' } })
     ]);
 
     return {
-      payouts: items.map(p => ({
+      payouts: items.map((p) => ({
         id: p.id,
         payoutNumber: p.payoutNumber,
         partnerId: p.partnerId,
         amount: Number(p.amount),
         bankName: p.bankName,
-        bankAccountNo: p.bankAccountNo,
+        bankAccountNo: maskBankAccount(p.bankAccountNo),
+        bankAccountNoMasked: maskBankAccount(p.bankAccountNo),
         bankAccountName: p.bankAccountName,
         bankReferenceCode: p.bankReferenceCode,
+        transferEvidence: p.transferEvidence,
+        reconcileNote: p.reconcileNote,
         status: p.status,
+        version: p.version,
         rejectionReason: p.rejectionReason,
         processedAt: p.processedAt ? p.processedAt.toISOString() : null,
         createdAt: p.createdAt.toISOString(),
@@ -584,15 +748,104 @@ export const LedgerService = {
         total,
         page: pageNum,
         limit: limitNum,
-        totalPages: Math.ceil(total / limitNum) || 1
+        totalPages: Math.ceil(total / limitNum) || 1,
+        stats: {
+          total: globalTotal,
+          requested: requestedCount,
+          processing: processingCount,
+          reconciling: reconcilingCount,
+          completed: completedCount,
+          rejected: rejectedCount
+        }
       }
+    };
+  },
+
+  /**
+   * ADMIN: Chi tiết đầy đủ yêu cầu rút tiền (được phép xem STK đầy đủ để lập lệnh & đối soát)
+   */
+  async getAdminPayoutById(payoutId) {
+    const payout = await prisma.payout.findUnique({
+      where: { id: payoutId },
+      include: {
+        partner: {
+          include: {
+            wallet: true,
+            receivable: true,
+            user: { select: { id: true, email: true, fullName: true } }
+          }
+        }
+      }
+    });
+
+    if (!payout) {
+      throw ApiError.notFound('Không tìm thấy yêu cầu rút tiền');
+    }
+
+    const [auditLogs, recentOrders] = await Promise.all([
+      prisma.auditLog.findMany({
+        where: { targetType: 'PAYOUT', targetId: payout.id },
+        orderBy: { createdAt: 'desc' },
+        include: { actor: { select: { id: true, fullName: true, email: true } } }
+      }),
+      prisma.order.findMany({
+        where: { listing: { partnerId: payout.partnerId }, status: 'COMPLETED' },
+        take: 10,
+        orderBy: { completedAt: 'desc' },
+        select: {
+          id: true,
+          orderNumber: true,
+          totalPrice: true,
+          merchandiseTotal: true,
+          serviceFee: true,
+          paymentMethod: true,
+          completedAt: true
+        }
+      })
+    ]);
+
+    return {
+      id: payout.id,
+      payoutNumber: payout.payoutNumber,
+      partnerId: payout.partnerId,
+      amount: Number(payout.amount),
+      bankName: payout.bankName,
+      bankAccountNo: payout.bankAccountNo,
+      bankAccountNoMasked: maskBankAccount(payout.bankAccountNo),
+      bankAccountName: payout.bankAccountName,
+      bankReferenceCode: payout.bankReferenceCode,
+      transferEvidence: payout.transferEvidence,
+      reconcileNote: payout.reconcileNote,
+      status: payout.status,
+      version: payout.version,
+      rejectionReason: payout.rejectionReason,
+      processedAt: payout.processedAt ? payout.processedAt.toISOString() : null,
+      createdAt: payout.createdAt.toISOString(),
+      partner: {
+        id: payout.partner.id,
+        businessName: payout.partner.businessName,
+        phone: payout.partner.phone,
+        address: payout.partner.address,
+        availableBalance: Number(payout.partner.wallet?.availableBalance || 0),
+        pendingBalance: Number(payout.partner.wallet?.pendingBalance || 0),
+        debtBalance: Number(payout.partner.receivable?.debtBalance || 0),
+        user: payout.partner.user
+      },
+      auditLogs,
+      recentCompletedOrders: recentOrders.map((o) => ({
+        ...o,
+        totalPrice: Number(o.totalPrice),
+        merchandiseTotal: Number(o.merchandiseTotal),
+        serviceFee: Number(o.serviceFee),
+        completedAt: o.completedAt ? o.completedAt.toISOString() : null
+      }))
     };
   },
 
   /**
    * ADMIN: Chuyển trạng thái yêu cầu rút tiền sang Đang xử lý (PROCESSING)
    */
-  async processPayout(adminUserId, payoutId) {
+  async processPayout(adminUserId, payoutId, { expectedVersion } = {}) {
     const payout = await prisma.payout.findUnique({
       where: { id: payoutId },
       include: { partner: true }
@@ -603,22 +856,28 @@ export const LedgerService = {
     }
 
     if (payout.status !== 'REQUESTED') {
-      throw ApiError.badRequest(`Không thể chuyển sang Đang xử lý khi yêu cầu đang ở trạng thái ${payout.status}`);
+      throw ApiError.conflict(`Không thể tiếp nhận xử lý khi yêu cầu đang ở trạng thái ${payout.status}`);
     }
 
-    const updated = await prisma.payout.update({
-      where: { id: payoutId },
+    const versionToCheck = expectedVersion !== undefined ? Number(expectedVersion) : payout.version;
+
+    const claimed = await prisma.payout.updateMany({
+      where: { id: payoutId, status: 'REQUESTED', version: versionToCheck },
       data: {
-        status: 'PROCESSING'
-      },
+        status: 'PROCESSING',
+        processedBy: adminUserId,
+        version: { increment: 1 }
+      }
+    });
+
+    if (claimed.count !== 1) {
+      throw ApiError.conflict('Yêu cầu rút tiền vừa được quản trị viên khác xử lý. Vui lòng tải lại.');
+    }
+
+    const updated = await prisma.payout.findUnique({
+      where: { id: payoutId },
       include: {
-        partner: {
-          select: {
-            id: true,
-            businessName: true,
-            phone: true
-          }
-        }
+        partner: { select: { id: true, businessName: true, phone: true } }
       }
     });
 
@@ -628,23 +887,72 @@ export const LedgerService = {
         action: 'PAYOUT_PROCESSING',
         targetType: 'PAYOUT',
         targetId: payout.id,
-        metadata: {
-          payoutNumber: payout.payoutNumber,
-          amount: Number(payout.amount),
-          partnerId: payout.partnerId
-        }
+        beforeData: { status: payout.status, version: payout.version },
+        afterData: { status: 'PROCESSING', version: updated.version },
+        reason: 'Admin tiếp nhận xử lý lệnh rút tiền'
       }
-    }).catch(err => console.error('Failed to create audit log:', err));
+    }).catch(() => {});
 
-    return updated;
+    return {
+      ...updated,
+      amount: Number(updated.amount)
+    };
   },
 
   /**
-   * ADMIN: Hoàn tất chuyển khoản rút tiền (COMPLETED) + Ghi mã giao dịch ngân hàng
+   * ADMIN: Đánh dấu Đang đối soát (RECONCILING) khi ngân hàng đã trừ tiền nhưng trạng thái chưa rõ,
+   * ngăn chi lại hoặc hoàn tiền vào ví.
    */
-  async completePayout(adminUserId, payoutId, { bankReferenceCode }) {
-    if (!bankReferenceCode || !bankReferenceCode.trim()) {
-      throw ApiError.badRequest('Vui lòng cung cấp mã giao dịch ngân hàng / ủy nhiệm chi (bankReferenceCode)');
+  async markReconcilingPayout(adminUserId, payoutId, { reconcileNote, bankReferenceCode, expectedVersion } = {}) {
+    if (!reconcileNote || !reconcileNote.trim()) {
+      throw ApiError.badRequest('Vui lòng ghi rõ lý do/tình trạng cần đối soát với ngân hàng');
+    }
+
+    const payout = await prisma.payout.findUnique({ where: { id: payoutId } });
+    if (!payout) throw ApiError.notFound('Không tìm thấy yêu cầu rút tiền');
+    if (payout.status !== 'PROCESSING') {
+      throw ApiError.conflict(`Chỉ có thể giữ ở Đang đối soát từ trạng thái PROCESSING (hiện tại: ${payout.status})`);
+    }
+
+    const versionToCheck = expectedVersion !== undefined ? Number(expectedVersion) : payout.version;
+    const claimed = await prisma.payout.updateMany({
+      where: { id: payoutId, status: 'PROCESSING', version: versionToCheck },
+      data: {
+        status: 'RECONCILING',
+        reconcileNote: reconcileNote.trim(),
+        ...(bankReferenceCode ? { bankReferenceCode: bankReferenceCode.trim() } : {}),
+        version: { increment: 1 }
+      }
+    });
+
+    if (claimed.count !== 1) {
+      throw ApiError.conflict('Trạng thái yêu cầu rút tiền vừa thay đổi đồng thời. Vui lòng tải lại.');
+    }
+
+    const updated = await prisma.payout.findUnique({ where: { id: payoutId } });
+    await prisma.auditLog.create({
+      data: {
+        actorId: adminUserId,
+        action: 'PAYOUT_RECONCILING',
+        targetType: 'PAYOUT',
+        targetId: payout.id,
+        beforeData: { status: payout.status, version: payout.version },
+        afterData: { status: 'RECONCILING', version: updated.version },
+        reason: reconcileNote.trim()
+      }
+    }).catch(() => {});
+
+    return { ...updated, amount: Number(updated.amount) };
+  },
+
+  /**
+   * ADMIN: Hoàn tất chuyển khoản rút tiền (COMPLETED) - Bắt buộc đã qua bước PROCESSING/RECONCILING & có mã GD
+   */
+  async completePayout(adminUserId, payoutId, { bankReferenceCode, transferEvidence, expectedVersion } = {}) {
+    const reference = typeof bankReferenceCode === 'string' ? bankReferenceCode.trim() : '';
+    const evidence = typeof transferEvidence === 'string' ? transferEvidence.trim() : '';
+    if (!reference || reference.length > 100) {
+      throw ApiError.badRequest('Vui lòng cung cấp mã giao dịch ngân hàng hợp lệ (tối đa 100 ký tự).');
     }
 
     return prisma.$transaction(async (tx) => {
@@ -657,8 +965,63 @@ export const LedgerService = {
         throw ApiError.notFound('Không tìm thấy yêu cầu rút tiền');
       }
 
-      if (!['REQUESTED', 'PROCESSING'].includes(payout.status)) {
-        throw ApiError.badRequest(`Yêu cầu rút tiền này đã hoàn tất hoặc bị từ chối (${payout.status})`);
+      if (!['PROCESSING', 'RECONCILING'].includes(payout.status)) {
+        throw ApiError.conflict(
+          payout.status === 'REQUESTED'
+            ? 'Vui lòng bấm "Nhận xử lý" (PROCESSING) trước khi xác nhận hoàn tất chuyển khoản'
+            : `Yêu cầu rút tiền này đang ở trạng thái ${payout.status}, không thể hoàn tất`
+        );
+      }
+
+      const existingCompletion = await tx.payout.findFirst({
+        where: { status: 'COMPLETED', bankReferenceCode: reference, id: { not: payoutId } },
+        select: { id: true }
+      });
+      if (existingCompletion) {
+        throw ApiError.conflict('Mã ngân hàng đã được sử dụng để hoàn tất một yêu cầu rút khác.');
+      }
+
+      const bankTransfer = await tx.bankTransaction.findUnique({ where: { externalId: reference } });
+      if (bankTransfer) {
+        const transferClaim = await tx.bankTransaction.updateMany({
+          where: {
+            id: bankTransfer.id,
+            direction: 'OUT',
+            amount: payout.amount,
+            matchStatus: { notIn: ['IGNORED', 'PROCESSED'] },
+            AND: [
+              { OR: [{ matchedEntityId: null }, { matchedEntityId: payout.id, matchedEntityType: 'PAYOUT' }] },
+              { OR: [{ receiverAccount: null }, { receiverAccount: '' }, { receiverAccount: payout.bankAccountNo }] }
+            ]
+          },
+          data: { matchStatus: 'PROCESSED', matchedEntityType: 'PAYOUT', matchedEntityId: payout.id, processedAt: new Date() }
+        });
+        if (transferClaim.count !== 1) {
+          throw ApiError.conflict('Giao dịch tiền ra không khớp khoản chi hoặc đã được xử lý.');
+        }
+      } else if (!evidence) {
+        throw ApiError.badRequest('Cần giao dịch tiền ra khớp trong sổ ngân hàng hoặc căn cứ chuyển khoản đã xác nhận.');
+      }
+
+      const versionToCheck = expectedVersion !== undefined ? Number(expectedVersion) : payout.version;
+      const claimed = await tx.payout.updateMany({
+        where: {
+          id: payoutId,
+          status: { in: ['PROCESSING', 'RECONCILING'] },
+          version: versionToCheck
+        },
+        data: {
+          status: 'COMPLETED',
+          bankReferenceCode: reference,
+          transferEvidence: evidence || null,
+          completedBy: adminUserId,
+          processedAt: new Date(),
+          version: { increment: 1 }
+        }
+      });
+
+      if (claimed.count !== 1) {
+        throw ApiError.conflict('Yêu cầu rút tiền vừa được quản trị viên khác quyết định. Vui lòng tải lại.');
       }
 
       const amt = Number(payout.amount);
@@ -684,28 +1047,20 @@ export const LedgerService = {
       ];
 
       await this.createDoubleEntryTransaction(tx, {
-        idempotencyKey: `payout_complete_${payout.id}`,
+        idempotencyKey: `payout_bank_${createHash('sha256').update(reference.toUpperCase()).digest('hex')}`,
+        requireNew: true,
+        partnerId: payout.partnerId,
+        metadata: { payoutId: payout.id },
         type: 'PAYOUT_COMPLETED',
         amount: amt,
-        description: `Hoàn tất chi trả tiền rút #${payout.payoutNumber} cho đối tác ${payout.partner.businessName} (Mã GD: ${bankReferenceCode.trim()})`,
+        description: `Hoàn tất chi trả tiền rút #${payout.payoutNumber} cho đối tác ${payout.partner.businessName} (Mã GD: ${reference})`,
         entries
       });
 
-      const updated = await tx.payout.update({
+      const updated = await tx.payout.findUnique({
         where: { id: payoutId },
-        data: {
-          status: 'COMPLETED',
-          bankReferenceCode: bankReferenceCode.trim(),
-          processedAt: new Date()
-        },
         include: {
-          partner: {
-            select: {
-              id: true,
-              businessName: true,
-              phone: true
-            }
-          }
+          partner: { select: { id: true, businessName: true, phone: true } }
         }
       });
 
@@ -715,33 +1070,40 @@ export const LedgerService = {
           action: 'PAYOUT_COMPLETED',
           targetType: 'PAYOUT',
           targetId: payout.id,
-          metadata: {
-            payoutNumber: payout.payoutNumber,
-            amount: amt,
-            partnerId: payout.partnerId,
-            bankReferenceCode: bankReferenceCode.trim()
-          }
+          beforeData: { status: payout.status, version: payout.version },
+          afterData: {
+            status: 'COMPLETED',
+            bankReferenceCode: reference,
+            transferEvidence: evidence || null,
+            version: updated.version
+          },
+          reason: `Chi trả thành công - Mã GD: ${reference}`
         }
-      }).catch(err => console.error('Failed to create audit log:', err));
+      }).catch(() => {});
 
-      // Notification to partner
       await tx.notification.create({
         data: {
           userId: payout.partner.userId,
           title: 'Yêu cầu rút tiền đã được xử lý thành công',
-          message: `Yêu cầu rút ${amt.toLocaleString('vi-VN')}đ (#${payout.payoutNumber}) đã được chuyển khoản thành công. Mã giao dịch ngân hàng: ${bankReferenceCode.trim()}`,
-          type: 'SYSTEM'
+          message: `Yêu cầu rút ${amt.toLocaleString('vi-VN')}đ (#${payout.payoutNumber}) đã được chuyển khoản thành công. Mã giao dịch ngân hàng: ${reference}`,
+          type: 'SYSTEM',
+          payload: { payoutId: payout.id, payoutNumber: payout.payoutNumber, actionUrl: '/partner/dashboard' }
         }
-      }).catch(err => console.error('Failed to create payout notification:', err));
+      }).catch(() => {});
 
-      return updated;
+      return { ...updated, amount: Number(updated.amount) };
+    }).catch((err) => {
+      if (err.code === 'P2002' && String(err.meta?.target).includes('idempotencyKey')) {
+        throw ApiError.conflict('Mã ngân hàng đã được sử dụng để hoàn tất một yêu cầu rút khác.');
+      }
+      throw err;
     });
   },
 
   /**
-   * ADMIN: Từ chối yêu cầu rút tiền (REJECTED) + Bút toán đảo hoàn tiền khả dụng
+   * ADMIN: Từ chối yêu cầu rút tiền (REJECTED) + Bút toán đảo hoàn tiền khả dụng đúng 1 lần
    */
-  async rejectPayout(adminUserId, payoutId, { rejectionReason }) {
+  async rejectPayout(adminUserId, payoutId, { rejectionReason, expectedVersion } = {}) {
     if (!rejectionReason || !rejectionReason.trim()) {
       throw ApiError.badRequest('Vui lòng nêu rõ lý do từ chối yêu cầu rút tiền');
     }
@@ -757,14 +1119,35 @@ export const LedgerService = {
       }
 
       if (!['REQUESTED', 'PROCESSING'].includes(payout.status)) {
-        throw ApiError.badRequest(`Yêu cầu rút tiền này đã hoàn tất hoặc bị từ chối (${payout.status})`);
+        throw ApiError.conflict(
+          payout.status === 'RECONCILING'
+            ? 'Yêu cầu đang ở trạng thái Đang đối soát với ngân hàng, không thể hoàn tiền về ví lúc này'
+            : `Yêu cầu rút tiền này đang ở trạng thái ${payout.status}, không thể từ chối`
+        );
+      }
+
+      const versionToCheck = expectedVersion !== undefined ? Number(expectedVersion) : payout.version;
+      const claimed = await tx.payout.updateMany({
+        where: {
+          id: payoutId,
+          status: { in: ['REQUESTED', 'PROCESSING'] },
+          version: versionToCheck
+        },
+        data: {
+          status: 'REJECTED',
+          rejectionReason: rejectionReason.trim(),
+          rejectedBy: adminUserId,
+          processedAt: new Date(),
+          version: { increment: 1 }
+        }
+      });
+
+      if (claimed.count !== 1) {
+        throw ApiError.conflict('Yêu cầu rút tiền vừa được quản trị viên khác quyết định. Vui lòng tải lại.');
       }
 
       const amt = Number(payout.amount);
 
-      // Reversal Double-Entry Ledger:
-      // Dr payout_clearing:        [amount]
-      // Cr partner_wallet:<id>:   [amount]
       const entries = [
         {
           accountCode: 'payout_clearing',
@@ -783,37 +1166,28 @@ export const LedgerService = {
         }
       ];
 
-      await this.createDoubleEntryTransaction(tx, {
+      await lockPartnerWallet(tx, payout.partnerId);
+      const reversal = await this.createDoubleEntryTransaction(tx, {
         idempotencyKey: `payout_reject_${payout.id}`,
+        partnerId: payout.partnerId,
         type: 'PAYOUT_REVERSAL',
         amount: amt,
         description: `Bút toán đảo hoàn tiền rút #${payout.payoutNumber} do bị từ chối: ${rejectionReason.trim()}`,
         entries
       });
 
-      // Hoàn trả số dư khả dụng cho ví đối tác
       await tx.partnerWallet.update({
         where: { partnerId: payout.partnerId },
         data: {
           availableBalance: { increment: amt }
         }
       });
+      await this.offsetPartnerCodDebt(tx, payout.partnerId, reversal.id);
 
-      const updated = await tx.payout.update({
+      const updated = await tx.payout.findUnique({
         where: { id: payoutId },
-        data: {
-          status: 'REJECTED',
-          rejectionReason: rejectionReason.trim(),
-          processedAt: new Date()
-        },
         include: {
-          partner: {
-            select: {
-              id: true,
-              businessName: true,
-              phone: true
-            }
-          }
+          partner: { select: { id: true, businessName: true, phone: true } }
         }
       });
 
@@ -823,26 +1197,23 @@ export const LedgerService = {
           action: 'PAYOUT_REJECTED',
           targetType: 'PAYOUT',
           targetId: payout.id,
-          metadata: {
-            payoutNumber: payout.payoutNumber,
-            amount: amt,
-            partnerId: payout.partnerId,
-            rejectionReason: rejectionReason.trim()
-          }
+          beforeData: { status: payout.status, version: payout.version },
+          afterData: { status: 'REJECTED', version: updated.version },
+          reason: rejectionReason.trim()
         }
-      }).catch(err => console.error('Failed to create audit log:', err));
+      }).catch(() => {});
 
-      // Notification to partner
       await tx.notification.create({
         data: {
           userId: payout.partner.userId,
           title: 'Yêu cầu rút tiền bị từ chối',
-          message: `Yêu cầu rút ${amt.toLocaleString('vi-VN')}đ (#${payout.payoutNumber}) đã bị từ chối. Lý do: ${rejectionReason.trim()}. Số tiền đã được hoàn trả về số dư khả dụng.`,
-          type: 'SYSTEM'
+          message: `Yêu cầu rút ${amt.toLocaleString('vi-VN')}đ (#${payout.payoutNumber}) đã bị từ chối. Lý do: ${rejectionReason.trim()}. Vui lòng xem số dư khả dụng sau đối soát ví.`,
+          type: 'SYSTEM',
+          payload: { payoutId: payout.id, payoutNumber: payout.payoutNumber, actionUrl: '/partner/dashboard' }
         }
-      }).catch(err => console.error('Failed to create payout notification:', err));
+      }).catch(() => {});
 
-      return updated;
-    });
+      return { ...updated, amount: Number(updated.amount) };
+    }, FINANCE_TX_OPTIONS);
   }
 };

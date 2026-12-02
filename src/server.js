@@ -11,6 +11,7 @@ import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { initSocket } from './config/socket.js';
 import { startExpirySweepWorker, stopExpirySweepWorker } from './workers/expirySweep.js';
 import { startPickupReminderWorker, stopPickupReminderWorker } from './workers/pickupReminderWorker.js';
+import { startPartnerWalletWorker, stopPartnerWalletWorker } from './workers/partnerWalletWorker.js';
 
 let server;
 
@@ -37,12 +38,13 @@ const startServer = async () => {
   startExpirySweepWorker(60000);
   // Khởi động tiến trình nhắc giờ lấy hàng tự động (mỗi 60s)
   startPickupReminderWorker(60000);
+  startPartnerWalletWorker();
 
   const handleShutdown = async (signal) => {
     console.log(`\n[Server] Received ${signal}. Closing HTTP server and database gracefully...`);
     stopExpirySweepWorker();
     stopPickupReminderWorker();
-    stopPickupReminderWorker();
+    stopPartnerWalletWorker();
     
     if (server) {
       server.close(async () => {
@@ -71,6 +73,7 @@ const startServer = async () => {
     console.error('[FATAL] Unhandled Promise Rejection:', reason);
     stopExpirySweepWorker();
     stopPickupReminderWorker();
+    stopPartnerWalletWorker();
     if (server) {
       server.close(async () => {
         await disconnectDatabase();
