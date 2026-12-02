@@ -67,10 +67,12 @@ export const chatController = {
       return res.status(400).json({ success: false, message: 'Nội dung tin nhắn không được để trống' });
     }
 
-    // Set headers for SSE streaming
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    // Set headers for SSE streaming (disable Nginx/proxy buffering so tokens flush immediately)
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Content-Encoding', 'identity');
     res.flushHeaders?.();
 
     const streamAbort = new AbortController();

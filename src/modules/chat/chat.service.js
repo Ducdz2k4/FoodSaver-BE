@@ -931,11 +931,147 @@ ${previewDaysText}
     ];
   } else {
     intent = 'QA_INFO';
-    systemDirective = `[JEV Directives]: Người dùng đang hỏi đáp kiến thức ẩm thực, mua sắm tiết kiệm hoặc cách bảo quản thực phẩm. Trả lời chi tiết, thực tế, bổ ích.`;
+
+    const needsFoodGrounding =
+      /\b(an|mon|thuc don|bua|com|chao|pho|bun|banh|di cho|nguyen lieu|nau|quan|giai cuu|can date|ngan sach|chi tieu|tiet kiem|re|kcal|calo|dinh duong|50k|100k|50\.000|100\.000|trieu)\b/i.test(
+        norm
+      );
+
+    let preGroundedContext = '';
+    if (needsFoodGrounding) {
+      const parsedBudgetInfo = parseBudgetAndDays(message);
+      const isVegAsk =
+        norm.includes('chay') ||
+        stripVN(context.profile?.dietary_goal || '').includes('an chay');
+      const maxBudgetFilter =
+        parsedBudgetInfo.budget > 0 && parsedBudgetInfo.budget <= 200000
+          ? parsedBudgetInfo.budget
+          : 0;
+
+      let deals = [];
+      let areaNote = '';
+      try {
+        const rescueRes = await searchRescueDeals({
+          maxPrice: maxBudgetFilter,
+          limit: 6,
+          isVegetarian: isVegAsk,
+          resolvedLocation: resolvedLoc,
+          existingProfile: context.profile,
+          sessionId: effectiveSessionId
+        });
+        deals =
+          rescueRes?.exactMatches?.length > 0
+            ? rescueRes.exactMatches
+            : rescueRes?.widerOptions || [];
+        if (rescueRes?.searchedArea) areaNote = rescueRes.searchedArea;
+      } catch {
+        deals = [];
+      }
+
+      // Fallback to active platform deals nationwide when guest location isn't resolved yet
+      if (deals.length === 0) {
+        try {
+          const baseWhere = {
+            status: { in: ['AVAILABLE', 'EXPIRING_SOON'] },
+            quantity: { gt: 0 },
+            expiryAt: { gt: new Date() },
+            ...(isVegAsk ? { isVegetarianVerified: true } : {}),
+            partner: { verificationStatus: 'VERIFIED', isSuspended: false, isOpen: true }
+          };
+          let rows = await prisma.listing.findMany({
+            where: {
+              ...baseWhere,
+              ...(maxBudgetFilter > 0 ? { discountPrice: { lte: maxBudgetFilter } } : {})
+            },
+            take: 6,
+            orderBy: { discountPrice: 'asc' },
+            include: {
+              partner: { select: { id: true, businessName: true, address: true } },
+              branch: { select: { id: true, branchName: true, address: true } }
+            }
+          });
+          if (rows.length === 0 && maxBudgetFilter > 0) {
+            rows = await prisma.listing.findMany({
+              where: baseWhere,
+              take: 6,
+              orderBy: { discountPrice: 'asc' },
+              include: {
+                partner: { select: { id: true, businessName: true, address: true } },
+                branch: { select: { id: true, branchName: true, address: true } }
+              }
+            });
+          }
+          deals = rows.map((l) => {
+            const orig = Number(l.originalPrice || 0);
+            const disc = Number(l.discountPrice || 0);
+            return {
+              id: l.id,
+              partnerId: l.partnerId,
+              title: l.title,
+              category: l.category,
+              originalPrice: orig,
+              discountPrice: disc,
+              totalPayable: disc,
+              discountPercent: orig > 0 ? Math.round(((orig - disc) / orig) * 100) : 0,
+              quantity: l.quantity,
+              partnerName: l.branch?.branchName
+                ? `${l.partner?.businessName} (${l.branch.branchName})`
+                : l.partner?.businessName || 'Đối tác FoodSaver',
+              address: l.pickupAddress || l.branch?.address || l.partner?.address || '',
+              images: Array.isArray(l.imageUrls) ? l.imageUrls : [],
+              pickupStartTime: l.pickupStartTime,
+              pickupEndTime: l.pickupEndTime,
+              distanceKm: null,
+              isVegetarianVerified: l.isVegetarianVerified,
+              partnerRating: 0,
+              partnerTotalReviews: 0,
+              partnerFollowers: 0,
+              completedOrders: 0,
+              isHighEngagement: false,
+              checkoutUrl: `/checkout/${l.id}`
+            };
+          });
+        } catch {
+          deals = [];
+        }
+      }
+
+      let dbRecipes = [];
+      try {
+        dbRecipes = await searchRecipes({ isVegetarian: isVegAsk, limit: 6 });
+      } catch {
+        dbRecipes = [];
+      }
+
+      if (deals.length > 0 && !richCards) {
+        richCards = { type: 'deals_list', data: deals.slice(0, 6) };
+      }
+
+      const dealLines = deals
+        .slice(0, 6)
+        .map(
+          (d) =>
+            `- [SÀN] "${d.title}" tại ${d.partnerName}: ${formatVND(d.discountPrice)} (gốc ${formatVND(d.originalPrice)}, -${d.discountPercent}%), còn ${d.quantity} suất, nhận ${d.pickupStartTime || 'trong ngày'}-${d.pickupEndTime || ''}${d.distanceKm != null ? `, cách ${d.distanceKm}km` : ''}${d.isVegetarianVerified ? ', món chay' : ''}`
+        );
+      const recipeLines = dbRecipes
+        .slice(0, 6)
+        .map(
+          (r) =>
+            `- [CÔNG THỨC] "${r.name}": ~${formatVND(r.cost)} (${r.calories || 0} kcal, ${r.cookTime || 20} phút)`
+        );
+
+      if (dealLines.length > 0 || recipeLines.length > 0) {
+        preGroundedContext = `\nDỮ LIỆU THẬT TỪ HỆ THỐNG FOODSAVER${areaNote ? ` (${areaNote})` : ''}:\n${
+          dealLines.length > 0 ? `Sản phẩm đang mở bán trên sàn:\n${dealLines.join('\n')}\n` : ''
+        }${recipeLines.length > 0 ? `Công thức nấu ăn có sẵn:\n${recipeLines.join('\n')}\n` : ''}QUY TẮC TRUNG THỰC: Ưu tiên gợi ý từ các món/công thức thật trên đây trước. TUYỆT ĐỐI KHÔNG tự bịa tên quán hay giá sàn FoodSaver giả, và KHÔNG nhắc tên hàm kỹ thuật nội bộ (như search_marketplace_products) trong câu trả lời.`;
+      }
+    }
+
+    systemDirective = `[JEV Directives]: Người dùng đang hỏi tư vấn ăn uống, thực đơn tiết kiệm, mua sắm hoặc bảo quản thực phẩm ("${message}"). Trả lời thực tế, rõ ràng, ưu tiên món thật đang mở bán và công thức có sẵn trong FoodSaver trước; nếu có gợi ý thêm nguyên liệu nấu ở nhà bên ngoài thì ghi rõ là ước tính tham khảo.${preGroundedContext}`;
     quickSuggestions = [
       'Lập kế hoạch ăn uống',
       'Tìm suất giải cứu gần tôi',
-      'Cách bảo quản thực phẩm cận date'
+      'Xem quán nổi bật quanh đây'
     ];
   }
 
@@ -972,7 +1108,7 @@ NGUYÊN TẮC CỐT LÕI:
 3. TRUNG THỰC DỮ LIỆU: Chỉ nêu tên quán, món ăn, giá cả, số đơn hoặc đánh giá có thật từ dữ liệu tool trả về; tuyệt đối không tự bịa số liệu hay chỉ số kỹ thuật nội bộ.
 4. TÔN TRỌNG SỨC KHỎE & THÓI QUEN: Luôn tuân thủ dị ứng, lịch ăn chay định kỳ hoặc mục tiêu đã lưu trong Bộ nhớ cá nhân. Nếu bộ nhớ lưu ngân sách theo tháng (VD: 3.000.000đ/tháng) mà bạn lên thực đơn N ngày, hãy tự quy đổi đúng tỷ lệ theo số ngày đó (VD: 1 ngày ~100.000đ, 4 ngày ~400.000đ), KHÔNG truyền cả ngân sách tháng cho 1 ngày.
 
-XƯNG HÔ: Tự xưng "${botPronoun}", gọi người dùng "${userPronoun}". Trình bày Markdown gọn đẹp.${userGreetingDirective}${locationNote}${memoryContextBlock}${newlySavedBlock}
+XƯNG HÔ & PHONG CÁCH: Tự xưng "${botPronoun}", gọi người dùng "${userPronoun}". Trình bày Markdown súc tích, dễ đọc như chuyên viên tư vấn ẩm thực FoodSaver (không lạm dụng emoji/icon trang trí). Ưu tiên gợi ý các món đang mở bán trên sàn FoodSaver và công thức trong hệ thống trước khi đề xuất món tự nấu tham khảo.${userGreetingDirective}${locationNote}${memoryContextBlock}${newlySavedBlock}
 
 ${systemDirective ? `GỢI Ý NGỮ CẢNH: ${systemDirective}` : ''}`;
 
@@ -991,8 +1127,14 @@ ${systemDirective ? `GỢI Ý NGỮ CẢNH: ${systemDirective}` : ''}`;
     content: message
   });
 
+  const explicitAgentToolAsk =
+    /\b(tim|kiem|gan day|gan toi|xung quanh|cua hang|quan nao|noi bat|chi tiet|doi khu vuc|chuyen sang|khu vuc|o dau|ban kinh)\b/i.test(
+      norm
+    );
+
   const useAgentLoop =
-    ['QA_INFO', 'RESCUE_DEALS_AGENT', 'HUNGRY_IMMEDIATE'].includes(intent) &&
+    (['RESCUE_DEALS_AGENT', 'HUNGRY_IMMEDIATE'].includes(intent) ||
+      (intent === 'QA_INFO' && explicitAgentToolAsk)) &&
     hasGroqKey;
 
   return {
@@ -1135,12 +1277,14 @@ export async function runBoundedAgentLoop({
   maxSteps = 4,
   maxTokens = 1200,
   temperature = 0.5,
-  signal = null
+  signal = null,
+  onToken = null
 }) {
   const tools = getOpenAIToolDefinitions();
   const loopMessages = [...messages];
   let toolSteps = 0;
   let collectedRichCard = null;
+  let hasDataToolResult = false;
 
   for (let step = 0; step < maxSteps; step++) {
     const res = await generateLLMResponseWithMeta({
@@ -1158,7 +1302,8 @@ export async function runBoundedAgentLoop({
         content: res.content || '',
         finishReason: res.finishReason || 'stop',
         toolSteps,
-        collectedRichCard
+        collectedRichCard,
+        streamed: false
       };
     }
 
@@ -1174,6 +1319,10 @@ export async function runBoundedAgentLoop({
       const fnName = String(rawFnName || '').replace(/^functions\//, '').trim();
       const fnArgs = tc?.function?.arguments || '{}';
       const result = await executeChatToolByName(fnName, fnArgs, runtimeCtx);
+
+      if (fnName !== 'set_search_location' && fnName !== 'update_user_memory') {
+        hasDataToolResult = true;
+      }
 
       if ((fnName === 'search_marketplace_products' || fnName === 'search_rescue_deals') && result && !collectedRichCard) {
         const deals = Array.isArray(result)
@@ -1198,9 +1347,36 @@ export async function runBoundedAgentLoop({
         content: JSON.stringify(result).slice(0, 2500)
       });
     }
+
+    // Once real data tools have returned results, break to stream the final answer live
+    if (onToken && hasDataToolResult) {
+      break;
+    }
   }
 
-  // Final synthesis turn without tools if maxSteps reached
+  // Final synthesis turn without tools (streams live when onToken is provided)
+  if (onToken) {
+    let streamedContent = '';
+    const finalStream = await streamLLMResponseWithMeta({
+      systemPrompt,
+      messages: loopMessages,
+      onToken: (tok) => {
+        streamedContent += tok;
+        onToken(tok);
+      },
+      maxTokens,
+      temperature,
+      signal
+    });
+    return {
+      content: finalStream.content || streamedContent,
+      finishReason: finalStream.finishReason || 'stop',
+      toolSteps,
+      collectedRichCard,
+      streamed: streamedContent.length > 0
+    };
+  }
+
   const finalRes = await generateLLMResponseWithMeta({
     systemPrompt,
     messages: loopMessages,
@@ -1212,7 +1388,8 @@ export async function runBoundedAgentLoop({
     content: finalRes.content || '',
     finishReason: finalRes.finishReason || 'stop',
     toolSteps,
-    collectedRichCard
+    collectedRichCard,
+    streamed: false
   };
 }
 
@@ -1501,14 +1678,15 @@ export async function streamChatPipeline({
         maxSteps: 4,
         maxTokens: 1400,
         temperature: 0.6,
-        signal
+        signal,
+        onToken
       });
       fullReply = loopRes.content || '';
       finishReason = loopRes.finishReason || 'stop';
       if (loopRes.collectedRichCard && !pipeline.richCards) {
         pipeline.richCards = loopRes.collectedRichCard;
       }
-      if (fullReply && onToken) onToken(fullReply);
+      if (!loopRes.streamed && fullReply && onToken) onToken(fullReply);
       if (finishReason === 'length' || finishReason === 'early_eof') {
         status = 'INTERRUPTED';
       }
