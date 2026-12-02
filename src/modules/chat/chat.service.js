@@ -40,6 +40,74 @@ function formatVND(n) {
   return (n || 0).toLocaleString('vi-VN') + 'đ';
 }
 
+const TOOL_STATUS_LABELS = {
+  search_rescue_deals: 'Tìm suất giải cứu cận date',
+  search_marketplace_products: 'Tìm sản phẩm đang mở bán trên sàn',
+  get_featured_stores: 'Tìm đối tác nổi bật gần bạn',
+  get_product_detail: 'Kiểm tra chi tiết món, hạn dùng và dị nguyên',
+  set_search_location: 'Cập nhật khu vực tìm kiếm',
+  search_recipes: 'Tra cứu công thức trong hệ thống',
+  estimate_min_cost: 'Ước tính chi phí ăn uống tối thiểu',
+  generate_meal_schedule: 'Lập lịch thực đơn theo ngân sách',
+  read_user_calendar: 'Kiểm tra lịch ăn hiện có',
+  update_user_memory: 'Cập nhật tùy chọn cá nhân'
+};
+
+function emitStatus(onStatus, payload) {
+  if (typeof onStatus === 'function') {
+    try {
+      onStatus({
+        timestamp: Date.now(),
+        ...payload
+      });
+    } catch {}
+  }
+}
+
+function summarizeToolArgs(rawArgs) {
+  try {
+    const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : rawArgs || {};
+    const parts = [];
+    if (args.area) parts.push(`Khu vực: ${args.area}`);
+    if (args.keyword) parts.push(`Từ khóa: ${args.keyword}`);
+    if (args.maxPrice) parts.push(`Tối đa ${formatVND(Number(args.maxPrice))}`);
+    if (args.radiusKm) parts.push(`Bán kính ${args.radiusKm}km`);
+    if (args.days) parts.push(`${args.days} ngày`);
+    if (args.budget) parts.push(`Ngân sách ${formatVND(Number(args.budget))}`);
+    if (args.date) parts.push(`Ngày ${args.date}`);
+    return parts.join(' · ');
+  } catch {
+    return '';
+  }
+}
+
+function summarizeToolResult(fnName, result) {
+  if (!result || typeof result !== 'object') return 'Đã xử lý xong';
+  if (result.error) return result.error;
+  if (fnName === 'search_rescue_deals' || fnName === 'search_marketplace_products') {
+    const exact = Array.isArray(result.exactMatches) ? result.exactMatches.length : (Array.isArray(result) ? result.length : 0);
+    const wider = Array.isArray(result.widerOptions) ? result.widerOptions.length : 0;
+    if (exact > 0) return `Tìm thấy ${exact} món phù hợp`;
+    if (wider > 0) return `Tìm thấy ${wider} món ở phạm vi mở rộng`;
+    return 'Chưa có món khớp trong khu vực';
+  }
+  if (fnName === 'get_featured_stores') {
+    const count = result.stores?.length || 0;
+    return count > 0 ? `Tìm thấy ${count} cửa hàng phù hợp` : 'Chưa có cửa hàng nổi bật ở gần';
+  }
+  if (fnName === 'search_recipes') {
+    const count = Array.isArray(result) ? result.length : 0;
+    return `Tìm thấy ${count} công thức`;
+  }
+  if (fnName === 'set_search_location') {
+    return result.area ? `Đã đặt khu vực: ${result.area}` : 'Đã kiểm tra vị trí';
+  }
+  if (fnName === 'generate_meal_schedule') {
+    return result.feasible ? `${result.days} ngày · ~${formatVND(result.actualTotalCost)}` : 'Cần điều chỉnh ngân sách';
+  }
+  return 'Hoàn tất';
+}
+
 function formatDateVN(dateStr) {
   if (!dateStr) return '';
   const parts = dateStr.split('-');
@@ -174,11 +242,19 @@ export async function prepareChatPipeline({
   clientTurnId = null,
   action = null,
   location = null,
-  clock = null
+  clock = null,
+  onStatus = null
 }) {
   const now = getNow(clock);
   const todayIso = getVnDateParts(now).isoDate;
   const effectiveSessionId = getChatSessionId(userId, sessionId);
+
+  emitStatus(onStatus, {
+    id: 'prepare-context',
+    phase: 'thinking',
+    label: 'Đang đọc ngữ cảnh và tùy chọn cá nhân',
+    status: 'running'
+  });
 
   const context = await buildContext({
     userId,
@@ -294,6 +370,14 @@ export async function prepareChatPipeline({
     requestLocation: location,
     sessionConfirmedLocation: getSessionState(effectiveSessionId, 'confirmedLocation'),
     profileFacts: context.profile
+  });
+
+  emitStatus(onStatus, {
+    id: 'prepare-context',
+    phase: 'thinking',
+    label: 'Đang đọc ngữ cảnh và tùy chọn cá nhân',
+    detail: resolvedLoc?.status === 'RESOLVED' ? `Vị trí: ${resolvedLoc.address}` : undefined,
+    status: 'done'
   });
 
   // [2.5] Condition-Based Rescue Purchase Assistant (strict transactional/constraint queries)
@@ -932,10 +1016,15 @@ ${previewDaysText}
   } else {
     intent = 'QA_INFO';
 
+    const recentFoodTopic = (context.recentTurns || []).some((t) =>
+      /\b(an|mon|thuc don|bua|com|giai cuu|can date|ngan sach|chi tieu|tiet kiem|quan|suat|50k|100k|300k)\b/i.test(
+        stripVN(String(t.content || ''))
+      )
+    );
     const needsFoodGrounding =
-      /\b(an|mon|thuc don|bua|com|chao|pho|bun|banh|di cho|nguyen lieu|nau|quan|giai cuu|can date|ngan sach|chi tieu|tiet kiem|re|kcal|calo|dinh duong|50k|100k|50\.000|100\.000|trieu)\b/i.test(
+      /\b(an|mon|thuc don|bua|com|chao|pho|bun|banh|di cho|nguyen lieu|nau|quan|giai cuu|can date|ngan sach|chi tieu|tiet kiem|re|kcal|calo|dinh duong|50k|100k|200k|300k|50\.000|100\.000|trieu|nguoi)\b/i.test(
         norm
-      );
+      ) || recentFoodTopic;
 
     let preGroundedContext = '';
     if (needsFoodGrounding) {
@@ -947,6 +1036,15 @@ ${previewDaysText}
         parsedBudgetInfo.budget > 0 && parsedBudgetInfo.budget <= 200000
           ? parsedBudgetInfo.budget
           : 0;
+
+      emitStatus(onStatus, {
+        id: 'ground-deals',
+        phase: 'tool_call',
+        toolName: 'search_marketplace_products',
+        label: 'Đang tìm món đang mở bán trên FoodSaver',
+        detail: resolvedLoc?.address ? `Khu vực: ${resolvedLoc.address}` : 'Quét toàn sàn',
+        status: 'running'
+      });
 
       let deals = [];
       let areaNote = '';
@@ -1036,12 +1134,38 @@ ${previewDaysText}
         }
       }
 
+      emitStatus(onStatus, {
+        id: 'ground-deals',
+        phase: 'tool_call',
+        toolName: 'search_marketplace_products',
+        label: 'Tìm món đang mở bán trên FoodSaver',
+        detail: deals.length > 0 ? `Tìm thấy ${deals.length} món phù hợp` : 'Chưa có món khớp bộ lọc',
+        status: 'done'
+      });
+
+      emitStatus(onStatus, {
+        id: 'ground-recipes',
+        phase: 'tool_call',
+        toolName: 'search_recipes',
+        label: 'Đang tra cứu công thức trong hệ thống',
+        status: 'running'
+      });
+
       let dbRecipes = [];
       try {
         dbRecipes = await searchRecipes({ isVegetarian: isVegAsk, limit: 6 });
       } catch {
         dbRecipes = [];
       }
+
+      emitStatus(onStatus, {
+        id: 'ground-recipes',
+        phase: 'tool_call',
+        toolName: 'search_recipes',
+        label: 'Tra cứu công thức trong hệ thống',
+        detail: `Tìm thấy ${dbRecipes.length} công thức`,
+        status: 'done'
+      });
 
       if (deals.length > 0 && !richCards) {
         richCards = { type: 'deals_list', data: deals.slice(0, 6) };
@@ -1095,17 +1219,31 @@ ${previewDaysText}
     ? `\nVỊ TRÍ HIỆN TẠI ĐÃ BIẾT CỦA ${userPronoun.toUpperCase()}: ${resolvedLoc.address} (nguồn: ${resolvedLoc.source}). KHÔNG hỏi lại khu vực nếu đã có thông tin này.`
     : '';
 
+  const explicitAgentToolAsk =
+    /\b(tim|kiem|gan day|gan toi|xung quanh|cua hang|quan nao|noi bat|chi tiet|doi khu vuc|chuyen sang|khu vuc|o dau|ban kinh)\b/i.test(
+      norm
+    );
+
+  const useAgentLoop =
+    (['RESCUE_DEALS_AGENT', 'HUNGRY_IMMEDIATE'].includes(intent) ||
+      (intent === 'QA_INFO' && explicitAgentToolAsk)) &&
+    hasGroqKey;
+
+  const toolSectionPrompt = useAgentLoop
+    ? `1. TỰ DO KẾT HỢP SKILLS & TOOLS: Bạn có quyền chủ động gọi và kết hợp các tools (\`search_marketplace_products\`, \`get_featured_stores\`, \`get_product_detail\`, \`search_rescue_deals\`, \`set_search_location\`, \`update_user_memory\`, \`search_recipes\`, \`generate_meal_schedule\`, \`estimate_min_cost\`, \`read_user_calendar\`) theo cách phù hợp nhất với ngữ cảnh.
+   - Khi người dùng hỏi hôm nay ăn gì, mua gì, đi chợ, lên thực đơn hoặc tìm quán/sản phẩm trên sàn, hãy chủ động gọi \`search_marketplace_products\` hoặc \`get_featured_stores\` để giới thiệu các sản phẩm & cửa hàng thật đang mở bán. Dùng \`get_product_detail\` khi cần kiểm tra dị nguyên, hạn dùng hoặc tồn kho chi tiết.
+   - Nếu người dùng nhắc khu vực mới, hãy gọi \`set_search_location\` rồi tìm món luôn.`
+    : `1. TRẢ LỜI TRỰC TIẾP TỪ DỮ LIỆU ĐÃ CUNG CẤP: Sử dụng trực tiếp danh sách món ăn, cửa hàng và công thức có sẵn trong ngữ cảnh để tư vấn. TUYỆT ĐỐI KHÔNG tự viết tên hàm, XML, DSML hay cú pháp gọi tool ra nội dung trả lời.`;
+
   // Static prefix at top for prompt-cache stability; dynamic profile & turn directives at bottom
-  const systemPrompt = `Bạn là Trợ lý Dinh dưỡng & Tài chính FoodSaver – một trợ lý AI thông minh, linh hoạt, sáng tạo và am hiểu ẩm thực Việt.
+  const systemPrompt = `Bạn là Trợ lý Dinh dưỡng & Chi tiêu FoodSaver – am hiểu ẩm thực Việt và dữ liệu sản phẩm trên FoodSaver.
 NGUYÊN TẮC CỐT LÕI:
-1. TỰ DO KẾT HỢP SKILLS & TOOLS: Bạn có quyền chủ động gọi và kết hợp các tools (\`search_marketplace_products\`, \`get_featured_stores\`, \`get_product_detail\`, \`search_rescue_deals\`, \`set_search_location\`, \`update_user_memory\`, \`search_recipes\`, \`generate_meal_schedule\`, \`estimate_min_cost\`, \`read_user_calendar\`) theo cách phù hợp nhất với ngữ cảnh.
-   - Khi người dùng hỏi hôm nay ăn gì, mua gì, đi chợ, lên thực đơn hoặc tìm quán/sản phẩm trên sàn, hãy chủ động gọi \`search_marketplace_products\` hoặc \`get_featured_stores\` để giới thiệu các sản phẩm & cửa hàng thật đang mở bán (không cần đợi người dùng nhắc chữ "giải cứu"). Dùng \`get_product_detail\` khi cần kiểm tra dị nguyên, hạn dùng hoặc tồn kho chi tiết.
-   - Nếu người dùng nhắc khu vực mới, hãy gọi \`set_search_location\` rồi tìm món luôn.
+${toolSectionPrompt}
 2. TƯ VẤN SÁNG TẠO, KHÔNG RẬP KHUÔN:
    - Nếu đã biết khu vực của người dùng (trong Bộ nhớ cá nhân hoặc Vị trí đã biết), dùng luôn để tìm kiếm, KHÔNG hỏi lại.
    - Nếu có quán tương tác cao / nhiều đơn hoàn tất / đánh giá tốt, hãy tự nhiên giới thiệu điểm nổi bật đó.
-   - Nếu bán kính gần chưa có suất nào nhưng tool trả về \`widerOptions\` ở xa hơn, hãy khéo léo gợi ý người dùng mở rộng phạm vi (kèm tên món/quán/mức giảm giá cụ thể từ tool).
-3. TRUNG THỰC DỮ LIỆU: Chỉ nêu tên quán, món ăn, giá cả, số đơn hoặc đánh giá có thật từ dữ liệu tool trả về; tuyệt đối không tự bịa số liệu hay chỉ số kỹ thuật nội bộ.
+   - Nếu bán kính gần chưa có suất nào nhưng hệ thống trả về lựa chọn ở phạm vi xa hơn, hãy khéo léo gợi ý mở rộng phạm vi (kèm tên món/quán/mức giảm giá cụ thể).
+3. TRUNG THỰC DỮ LIỆU: Chỉ nêu tên quán, món ăn, giá cả, số đơn hoặc đánh giá có thật từ dữ liệu hệ thống cung cấp; tuyệt đối không tự bịa số liệu hay nhắc tên hàm kỹ thuật nội bộ.
 4. TÔN TRỌNG SỨC KHỎE & THÓI QUEN: Luôn tuân thủ dị ứng, lịch ăn chay định kỳ hoặc mục tiêu đã lưu trong Bộ nhớ cá nhân. Nếu bộ nhớ lưu ngân sách theo tháng (VD: 3.000.000đ/tháng) mà bạn lên thực đơn N ngày, hãy tự quy đổi đúng tỷ lệ theo số ngày đó (VD: 1 ngày ~100.000đ, 4 ngày ~400.000đ), KHÔNG truyền cả ngân sách tháng cho 1 ngày.
 
 XƯNG HÔ & PHONG CÁCH: Tự xưng "${botPronoun}", gọi người dùng "${userPronoun}". Trình bày Markdown súc tích, dễ đọc như chuyên viên tư vấn ẩm thực FoodSaver (không lạm dụng emoji/icon trang trí). Ưu tiên gợi ý các món đang mở bán trên sàn FoodSaver và công thức trong hệ thống trước khi đề xuất món tự nấu tham khảo.${userGreetingDirective}${locationNote}${memoryContextBlock}${newlySavedBlock}
@@ -1126,16 +1264,6 @@ ${systemDirective ? `GỢI Ý NGỮ CẢNH: ${systemDirective}` : ''}`;
     role: 'user',
     content: message
   });
-
-  const explicitAgentToolAsk =
-    /\b(tim|kiem|gan day|gan toi|xung quanh|cua hang|quan nao|noi bat|chi tiet|doi khu vuc|chuyen sang|khu vuc|o dau|ban kinh)\b/i.test(
-      norm
-    );
-
-  const useAgentLoop =
-    (['RESCUE_DEALS_AGENT', 'HUNGRY_IMMEDIATE'].includes(intent) ||
-      (intent === 'QA_INFO' && explicitAgentToolAsk)) &&
-    hasGroqKey;
 
   return {
     systemPrompt,
@@ -1278,7 +1406,8 @@ export async function runBoundedAgentLoop({
   maxTokens = 1200,
   temperature = 0.5,
   signal = null,
-  onToken = null
+  onToken = null,
+  onStatus = null
 }) {
   const tools = getOpenAIToolDefinitions();
   const loopMessages = [...messages];
@@ -1287,6 +1416,14 @@ export async function runBoundedAgentLoop({
   let hasDataToolResult = false;
 
   for (let step = 0; step < maxSteps; step++) {
+    const thinkStepId = `agent-think-${step}`;
+    emitStatus(onStatus, {
+      id: thinkStepId,
+      phase: 'thinking',
+      label: step === 0 ? 'Đang phân tích và chọn công cụ tra cứu' : 'Đang đánh giá kết quả bước tiếp theo',
+      status: 'running'
+    });
+
     const res = await generateLLMResponseWithMeta({
       systemPrompt,
       messages: loopMessages,
@@ -1298,6 +1435,12 @@ export async function runBoundedAgentLoop({
     });
 
     if (!Array.isArray(res.toolCalls) || res.toolCalls.length === 0) {
+      emitStatus(onStatus, {
+        id: thinkStepId,
+        phase: 'thinking',
+        label: 'Hoàn tất phân tích câu hỏi',
+        status: 'done'
+      });
       return {
         content: res.content || '',
         finishReason: res.finishReason || 'stop',
@@ -1307,6 +1450,14 @@ export async function runBoundedAgentLoop({
       };
     }
 
+    emitStatus(onStatus, {
+      id: thinkStepId,
+      phase: 'thinking',
+      label: 'Đang phân tích và chọn công cụ tra cứu',
+      detail: `Gọi ${res.toolCalls.length} công cụ`,
+      status: 'done'
+    });
+
     toolSteps += 1;
     loopMessages.push({
       role: 'assistant',
@@ -1314,11 +1465,34 @@ export async function runBoundedAgentLoop({
       tool_calls: res.toolCalls
     });
 
-    for (const tc of res.toolCalls) {
+    for (let tIdx = 0; tIdx < res.toolCalls.length; tIdx++) {
+      const tc = res.toolCalls[tIdx];
       const rawFnName = tc?.function?.name;
       const fnName = String(rawFnName || '').replace(/^functions\//, '').trim();
       const fnArgs = tc?.function?.arguments || '{}';
+      const stepId = `tool-${step}-${tIdx}-${fnName}`;
+      const toolLabel = TOOL_STATUS_LABELS[fnName] || `Đang chạy ${fnName}`;
+      const argsSummary = summarizeToolArgs(fnArgs);
+
+      emitStatus(onStatus, {
+        id: stepId,
+        phase: 'tool_call',
+        toolName: fnName,
+        label: toolLabel,
+        detail: argsSummary || undefined,
+        status: 'running'
+      });
+
       const result = await executeChatToolByName(fnName, fnArgs, runtimeCtx);
+
+      emitStatus(onStatus, {
+        id: stepId,
+        phase: 'tool_call',
+        toolName: fnName,
+        label: toolLabel,
+        detail: summarizeToolResult(fnName, result),
+        status: result?.error ? 'error' : 'done'
+      });
 
       if (fnName !== 'set_search_location' && fnName !== 'update_user_memory') {
         hasDataToolResult = true;
@@ -1357,10 +1531,27 @@ export async function runBoundedAgentLoop({
   // Final synthesis turn without tools (streams live when onToken is provided)
   if (onToken) {
     let streamedContent = '';
+    let sentStreamingStatus = false;
+    emitStatus(onStatus, {
+      id: 'compose-reply',
+      phase: 'thinking',
+      label: 'Đang tổng hợp dữ liệu và soạn câu trả lời',
+      status: 'running'
+    });
+
     const finalStream = await streamLLMResponseWithMeta({
       systemPrompt,
       messages: loopMessages,
       onToken: (tok) => {
+        if (!sentStreamingStatus) {
+          sentStreamingStatus = true;
+          emitStatus(onStatus, {
+            id: 'compose-reply',
+            phase: 'streaming',
+            label: 'Đang trả lời trực tiếp',
+            status: 'running'
+          });
+        }
         streamedContent += tok;
         onToken(tok);
       },
@@ -1368,6 +1559,14 @@ export async function runBoundedAgentLoop({
       temperature,
       signal
     });
+
+    emitStatus(onStatus, {
+      id: 'compose-reply',
+      phase: 'streaming',
+      label: 'Hoàn tất trả lời',
+      status: 'done'
+    });
+
     return {
       content: finalStream.content || streamedContent,
       finishReason: finalStream.finishReason || 'stop',
@@ -1418,7 +1617,8 @@ export async function processChatMessage({
   clientTurnId = null,
   action = null,
   location = null,
-  clock = null
+  clock = null,
+  onStatus = null
 }) {
   const effectiveSessionId = getChatSessionId(userId, sessionId);
   const existingTurn = await findCompletedTurn(effectiveSessionId, clientTurnId);
@@ -1444,7 +1644,8 @@ export async function processChatMessage({
     clientTurnId,
     action,
     location,
-    clock
+    clock,
+    onStatus
   });
 
   let replyText = '';
@@ -1597,7 +1798,8 @@ export async function streamChatPipeline({
   location = null,
   clock = null,
   signal = null,
-  onToken
+  onToken,
+  onStatus = null
 }) {
   const effectiveSessionId = getChatSessionId(userId, sessionId);
   const existingTurn = await findCompletedTurn(effectiveSessionId, clientTurnId);
@@ -1641,7 +1843,8 @@ export async function streamChatPipeline({
     clientTurnId,
     action,
     location,
-    clock
+    clock,
+    onStatus
   });
 
   // Persist tool receipt immediately before LLM streaming so interrupt never loses committed calendar write
@@ -1679,7 +1882,8 @@ export async function streamChatPipeline({
         maxTokens: 1400,
         temperature: 0.6,
         signal,
-        onToken
+        onToken,
+        onStatus
       });
       fullReply = loopRes.content || '';
       finishReason = loopRes.finishReason || 'stop';
@@ -1708,16 +1912,38 @@ export async function streamChatPipeline({
     }
   } else {
     try {
+      emitStatus(onStatus, {
+        id: 'compose-reply',
+        phase: 'thinking',
+        label: 'Đang tổng hợp dữ liệu và soạn câu trả lời',
+        status: 'running'
+      });
+      let sentStreamingStatus = false;
       const streamRes = await streamLLMResponseWithMeta({
         systemPrompt: pipeline.systemPrompt,
         messages: pipeline.llmMessages,
         onToken: (tok) => {
+          if (!sentStreamingStatus) {
+            sentStreamingStatus = true;
+            emitStatus(onStatus, {
+              id: 'compose-reply',
+              phase: 'streaming',
+              label: 'Đang trả lời trực tiếp',
+              status: 'running'
+            });
+          }
           fullReply += tok;
           if (onToken) onToken(tok);
         },
         maxTokens: 1400,
         temperature: 0.6,
         signal
+      });
+      emitStatus(onStatus, {
+        id: 'compose-reply',
+        phase: 'streaming',
+        label: 'Hoàn tất trả lời',
+        status: 'done'
       });
       fullReply = streamRes.content || fullReply;
       finishReason = streamRes.finishReason || 'stop';

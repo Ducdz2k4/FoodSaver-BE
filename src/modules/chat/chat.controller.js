@@ -93,6 +93,11 @@ export const chatController = {
         action: action || null,
         location: location || null,
         signal: streamAbort.signal,
+        onStatus: (step) => {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'status', step, turnId: clientTurnId || undefined })}\n\n`);
+          }
+        },
         onToken: (tok) => {
           if (!res.writableEnded) {
             res.write(`data: ${JSON.stringify({ type: 'token', content: tok, turnId: clientTurnId || undefined })}\n\n`);

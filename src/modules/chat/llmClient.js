@@ -6,6 +6,13 @@
  * Fallback: Groq (qwen/qwen3.8-27b)
  */
 
+function stripRawToolMarkup(text = '') {
+  return String(text || '')
+    .replace(/<[｜|]\s*DSML\s*[｜|][\s\S]*$/i, '')
+    .replace(/<\/?[｜|]\s*DSML\s*[｜|][^>]*>/gi, '')
+    .trim();
+}
+
 function isContextLengthErrorText(errText = '') {
   const lower = String(errText).toLowerCase();
   return (
@@ -147,8 +154,9 @@ export async function generateLLMResponseWithMeta({
 
       const data = await res.json();
       const choice = data.choices?.[0];
+      const rawContent = choice?.message?.content?.trim() || '';
       return {
-        content: choice?.message?.content?.trim() || '',
+        content: stripRawToolMarkup(rawContent),
         finishReason: choice?.finish_reason || 'stop',
         toolCalls: Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [],
         providerUsed: provider.name,
@@ -225,6 +233,7 @@ export async function streamLLMResponseWithMeta({
       let finishReason = 'stop';
       let sawFinishReason = false;
       let sawDoneMarker = false;
+      let hitToolMarkup = false;
 
       const handleLine = (line) => {
         const trimmed = line.trim();
@@ -243,8 +252,17 @@ export async function streamLLMResponseWithMeta({
             sawFinishReason = true;
           }
           const delta = choice?.delta;
-          if (delta?.content) {
-            accumulatedContent += delta.content;
+          if (delta?.content && !hitToolMarkup) {
+            const candidate = accumulatedContent + delta.content;
+            if (/<[｜|]\s*DSML/i.test(candidate)) {
+              hitToolMarkup = true;
+              const clean = stripRawToolMarkup(candidate);
+              const extra = clean.slice(accumulatedContent.length);
+              accumulatedContent = clean;
+              if (extra && onToken) onToken(extra);
+              return;
+            }
+            accumulatedContent = candidate;
             if (onToken) {
               onToken(delta.content);
             }
