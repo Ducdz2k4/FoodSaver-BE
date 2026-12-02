@@ -3,32 +3,128 @@
     {
       "key": "address_form",
       "label": "Cách xưng hô",
+      "category": "Giao tiếp",
       "priority": 1,
       "ask_prompt": "Bạn muốn mình xưng hô thế nào cho thoải mái nhất (bạn/mình, anh/em, chị/em)?"
     },
     {
+      "key": "bot_form",
+      "label": "Cách trợ lý tự xưng",
+      "category": "Giao tiếp",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "nickname",
+      "label": "Tên gọi thân mật",
+      "category": "Giao tiếp",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
       "key": "dietary_goal",
       "label": "Mục tiêu ăn uống",
+      "category": "Dinh dưỡng",
       "priority": 2,
       "ask_prompt": "Mục tiêu chính của bạn tháng này là tiết kiệm tiền, ăn ngon đủ chất, hay giảm cân/tăng cơ?"
     },
     {
+      "key": "vegetarian_schedule",
+      "label": "Lịch ăn chay định kỳ",
+      "category": "Dinh dưỡng",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
       "key": "daily_budget_target",
-      "label": "Mức chi tiêu ăn uống trung bình mong muốn",
+      "label": "Ngân sách ăn uống mỗi ngày",
+      "category": "Tài chính",
       "priority": 3,
       "ask_prompt": "Bạn thường muốn phân bổ khoảng bao nhiêu tiền cho việc ăn uống mỗi ngày?"
     },
     {
+      "key": "monthly_food_budget",
+      "label": "Ngân sách ăn uống mỗi tháng",
+      "category": "Tài chính",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "monthly_income",
+      "label": "Thu nhập cá nhân",
+      "category": "Tài chính",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "financial_goal",
+      "label": "Mục tiêu tài chính & tiết kiệm",
+      "category": "Tài chính",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
       "key": "allergies",
       "label": "Dị ứng hoặc kiêng kỵ thực phẩm",
+      "category": "Sức khỏe",
       "priority": 4,
       "ask_prompt": "Bạn có bị dị ứng hoặc cần kiêng loại thực phẩm nào (như hải sản, đậu phộng, bò...) không?"
     },
     {
+      "key": "allergens",
+      "label": "Chất gây dị ứng đã khai báo",
+      "category": "Sức khỏe",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "health_goal",
+      "label": "Tình trạng & mục tiêu sức khỏe",
+      "category": "Sức khỏe",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "disliked_foods",
+      "label": "Món ăn / nguyên liệu không thích",
+      "category": "Khẩu vị",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "taste_preference",
+      "label": "Khẩu vị & sở thích ăn uống",
+      "category": "Khẩu vị",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
       "key": "cooking_habit",
       "label": "Thói quen nấu nướng",
+      "category": "Sinh hoạt",
       "priority": 5,
       "ask_prompt": "Bạn thường tự nấu cơm ở nhà, nấu 1 lần ăn cả ngày hay chủ yếu mua đồ ăn bên ngoài?"
+    },
+    {
+      "key": "household_size",
+      "label": "Số người ăn / gia đình",
+      "category": "Sinh hoạt",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "preferred_meal_times",
+      "label": "Khung giờ ăn & nhận món quen thuộc",
+      "category": "Sinh hoạt",
+      "priority": 99,
+      "ask_prompt": ""
+    },
+    {
+      "key": "preferred_area",
+      "label": "Khu vực sinh sống / làm việc",
+      "category": "Vị trí",
+      "priority": 99,
+      "ask_prompt": ""
     }
   ]
 }

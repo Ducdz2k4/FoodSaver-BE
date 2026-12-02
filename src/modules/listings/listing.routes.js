@@ -1,12 +1,14 @@
 import { Router } from 'express';
 import { ListingController } from './listing.controller.js';
 import { validate } from '../../shared/middlewares/validate.js';
-import { authenticate, authorize } from '../../shared/middlewares/auth.js';
-import { requireVerifiedPartner } from '../../shared/middlewares/partnerGuard.js';
+import { authenticate, authorize, optionalAuth } from '../../shared/middlewares/auth.js';
+import { requireVerifiedPartner, requireActivePartnerSales } from '../../shared/middlewares/partnerGuard.js';
 import {
   createListingSchema,
   updateListingSchema,
   updateListingStatusSchema,
+  adminTakedownListingSchema,
+  adminRestoreListingSchema,
   queryListingsSchema
 } from './listing.validation.js';
 
@@ -17,7 +19,7 @@ const adminRouter = Router();
 // ==========================================
 // 1. PUBLIC ROUTES (Customer Discovery)
 // ==========================================
-publicRouter.get('/', validate(queryListingsSchema), ListingController.getPublicListings);
+publicRouter.get('/', optionalAuth, validate(queryListingsSchema), ListingController.getPublicListings);
 publicRouter.get('/:id', ListingController.getListingById);
 
 // ==========================================
@@ -25,10 +27,10 @@ publicRouter.get('/:id', ListingController.getListingById);
 // ==========================================
 partnerRouter.use(authenticate, requireVerifiedPartner);
 
-partnerRouter.post('/', validate(createListingSchema), ListingController.create);
+partnerRouter.post('/', requireActivePartnerSales, validate(createListingSchema), ListingController.create);
 partnerRouter.get('/', ListingController.getPartnerListings);
-partnerRouter.put('/:id', validate(updateListingSchema), ListingController.update);
-partnerRouter.patch('/:id/status', validate(updateListingStatusSchema), ListingController.toggleStatus);
+partnerRouter.put('/:id', requireActivePartnerSales, validate(updateListingSchema), ListingController.update);
+partnerRouter.patch('/:id/status', requireActivePartnerSales, validate(updateListingStatusSchema), ListingController.toggleStatus);
 partnerRouter.delete('/:id', ListingController.delete);
 
 // ==========================================
@@ -37,6 +39,7 @@ partnerRouter.delete('/:id', ListingController.delete);
 adminRouter.use(authenticate, authorize('ADMIN', 'SYS_ADMIN'));
 
 adminRouter.get('/', ListingController.getAdminListings);
-adminRouter.patch('/:id/status', validate(updateListingStatusSchema), ListingController.toggleStatus);
+adminRouter.post('/:id/takedown', validate(adminTakedownListingSchema), ListingController.adminTakedown);
+adminRouter.post('/:id/restore', validate(adminRestoreListingSchema), ListingController.adminRestore);
 
 export { publicRouter as listingRoutes, partnerRouter as partnerListingRoutes, adminRouter as adminListingRoutes };

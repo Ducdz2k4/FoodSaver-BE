@@ -21,7 +21,11 @@ const SAFE_USER_SELECT = {
       id: true,
       businessName: true,
       verificationStatus: true,
-      businessType: true
+      businessType: true,
+      isSuspended: true,
+      suspendedReason: true,
+      suspendedScope: true,
+      isOpen: true
     }
   }
 };
@@ -41,7 +45,7 @@ export const UserModel = {
   /**
    * Prisma ORM: Find all users with pagination, filters and search
    */
-  async findAll({ page = 1, limit = 10, search, role, status } = {}) {
+  async findAll({ page = 1, limit = 10, search, role, status, partnerCapability } = {}) {
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
     const skip = (pageNum - 1) * limitNum;
@@ -49,6 +53,13 @@ export const UserModel = {
 
     if (role) where.role = role;
     if (status) where.status = status;
+    if (partnerCapability) {
+      if (partnerCapability === 'NONE') {
+        where.partnerProfile = { is: null };
+      } else {
+        where.partnerProfile = { is: { verificationStatus: partnerCapability } };
+      }
+    }
     if (search) {
       where.OR = [
         { fullName: { contains: search } },
@@ -56,7 +67,15 @@ export const UserModel = {
       ];
     }
 
-    const [users, total] = await Promise.all([
+    const [
+      users,
+      total,
+      globalTotal,
+      customersCount,
+      verifiedPartnersCount,
+      adminStaffCount,
+      bannedOrInactiveCount
+    ] = await Promise.all([
       prisma.user.findMany({
         where,
         skip,
@@ -64,7 +83,12 @@ export const UserModel = {
         orderBy: { createdAt: 'desc' },
         select: SAFE_USER_SELECT
       }),
-      prisma.user.count({ where })
+      prisma.user.count({ where }),
+      prisma.user.count(),
+      prisma.user.count({ where: { role: 'USER' } }),
+      prisma.partnerProfile.count({ where: { verificationStatus: 'VERIFIED' } }),
+      prisma.user.count({ where: { role: { in: ['ADMIN', 'SYS_ADMIN'] } } }),
+      prisma.user.count({ where: { status: { in: ['BANNED', 'INACTIVE'] } } })
     ]);
 
     return {
@@ -72,7 +96,14 @@ export const UserModel = {
       total,
       page: pageNum,
       limit: limitNum,
-      totalPages: Math.ceil(total / limitNum)
+      totalPages: Math.ceil(total / limitNum) || 1,
+      stats: {
+        total: globalTotal,
+        customersCount,
+        verifiedPartnersCount,
+        adminStaffCount,
+        bannedOrInactiveCount
+      }
     };
   },
 
@@ -150,8 +181,8 @@ export const UserModel = {
   /**
    * Prisma ORM: Update existing user by ID
    */
-  async update(id, data) {
-    const user = await prisma.user.update({
+  async update(id, data, db = prisma) {
+    const user = await db.user.update({
       where: { id },
       data,
       select: SAFE_USER_SELECT
@@ -162,8 +193,8 @@ export const UserModel = {
   /**
    * Prisma ORM: Delete user by ID
    */
-  async delete(id) {
-    return prisma.user.delete({
+  async delete(id, db = prisma) {
+    return db.user.delete({
       where: { id },
       select: { id: true, email: true }
     });

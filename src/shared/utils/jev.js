@@ -7,14 +7,42 @@ import { ApiError } from './apiError.js';
  * @returns {Promise<{ urgencyScore: number, wasteRisk: string, shouldDeepDiscount: boolean, confidence: number }>}
  */
 export async function evaluateListingWithJev(listing) {
-  if (!env.jev.apiKey) {
-    throw ApiError.serviceUnavailable('Jev AI chưa được cấu hình. Không thể đánh giá listing lúc này.');
-  }
-
   const hoursRemaining = Math.max(
     0.1,
     (new Date(listing.expiryAt).getTime() - Date.now()) / 3600000
   );
+
+  const deterministicFallback = () => {
+    let wasteRisk = 'LOW';
+    let urgencyScore = 0.25;
+    if (hoursRemaining <= 2) {
+      wasteRisk = 'CRITICAL';
+      urgencyScore = 0.92;
+    } else if (hoursRemaining <= 4) {
+      wasteRisk = 'HIGH';
+      urgencyScore = 0.72;
+    } else if (hoursRemaining <= 8) {
+      wasteRisk = 'MEDIUM';
+      urgencyScore = 0.48;
+    }
+    const orig = Number(listing.originalPrice || 0);
+    const disc = Number(listing.discountPrice || 0);
+    const discountRatio = orig > 0 ? (orig - disc) / orig : 0;
+    const shouldDeepDiscount = hoursRemaining <= 2 && Number(listing.quantity || 0) >= 5 && discountRatio < 0.7;
+
+    return {
+      urgencyScore,
+      wasteRisk,
+      shouldDeepDiscount,
+      confidence: 0.75,
+      modelUsed: 'rule-fallback-v1',
+      aiStatus: 'FALLBACK'
+    };
+  };
+
+  if (!env.jev.apiKey || !env.jev.apiUrl) {
+    return deterministicFallback();
+  }
 
   const payload = {
     model: env.jev.model || 'jev-latest',
@@ -60,6 +88,8 @@ export async function evaluateListingWithJev(listing) {
   };
 
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
     const response = await fetch(env.jev.apiUrl, {
       method: 'POST',
       headers: {
@@ -67,13 +97,15 @@ export async function evaluateListingWithJev(listing) {
         'Content-Type': 'application/json',
         'User-Agent': 'FoodSaver-SystemOne/1.0'
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
 
     if (!response.ok) {
       const errText = await response.text();
-      console.error(`[Jev AI Error] Status ${response.status}: ${errText}`);
-      throw new Error(`Jev AI evaluation failed with status ${response.status}`);
+      console.warn(`[Jev AI Fallback] Status ${response.status}: ${errText}`);
+      return deterministicFallback();
     }
 
     const data = await response.json();
@@ -90,10 +122,11 @@ export async function evaluateListingWithJev(listing) {
       wasteRisk,
       shouldDeepDiscount,
       confidence,
-      modelUsed: data.model
+      modelUsed: data.model,
+      aiStatus: 'OK'
     };
   } catch (error) {
-    console.error('[Jev AI Execution Error]:', error.message);
-    throw ApiError.serviceUnavailable('Jev AI không phản hồi. Vui lòng thử lại sau.');
+    console.warn('[Jev AI Fallback - network/timeout]:', error.message);
+    return deterministicFallback();
   }
 }

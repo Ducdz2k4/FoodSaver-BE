@@ -14,8 +14,9 @@ router.get('/vietqr/:orderId', paymentController.getVietQr);
 // 3. Khách hàng bấm xác thực thanh toán tức thì qua xGate API
 router.post('/verify-order/:orderId', authenticate, paymentController.verifyOrder);
 
-// 4. Admin xem thống kê giao dịch xGate & kích hoạt đối soát tự động
+// 4. Admin xem thống kê giao dịch xGate, đồng bộ phân trang toàn kỳ & đối soát thủ công
 router.get('/xgate/transactions', authenticate, authorize('ADMIN', 'SYS_ADMIN'), paymentController.getXGateTransactions);
 router.post('/xgate/sync', authenticate, authorize('ADMIN', 'SYS_ADMIN'), paymentController.syncXGate);
+router.post('/xgate/transactions/:id/resolve', authenticate, authorize('ADMIN', 'SYS_ADMIN'), paymentController.resolveBankTransaction);
 
 export const paymentRoutes = router;

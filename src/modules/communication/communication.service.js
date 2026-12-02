@@ -10,7 +10,7 @@ export const CommunicationService = {
     const order = await prisma.order.findUnique({
       where: { id: orderId },
       include: {
-        listing: { include: { partner: true } },
+        listing: { include: { branch: true, partner: true } },
         customer: true
       }
     });
@@ -50,10 +50,12 @@ export const CommunicationService = {
         id: order.id,
         orderNumber: order.orderNumber,
         listingTitle: order.listing.title,
-        partnerName: order.listing.partner.businessName,
+        partnerName: order.listing.branch?.branchName
+          ? `${order.listing.partner.businessName} (${order.listing.branch.branchName})`
+          : order.listing.partner.businessName,
         customerName: order.customer.fullName,
         customerPhone: order.customerPhone || order.customer.phone,
-        partnerPhone: order.listing.partner.phone
+        partnerPhone: order.listing.branch?.phone || order.listing.partner.phone
       }
     };
   },

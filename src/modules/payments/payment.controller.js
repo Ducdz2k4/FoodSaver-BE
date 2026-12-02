@@ -150,25 +150,35 @@ export const paymentController = {
   }),
 
   /**
-   * Admin tra cứu lịch sử giao dịch trực tiếp từ xGate REST API
+   * Admin tra cứu sổ giao dịch ngân hàng đã đồng bộ (hoặc phân trang/tổng kỳ)
    */
   getXGateTransactions: asyncHandler(async (req, res) => {
-    const query = req.query;
-    const result = await XGateService.fetchTransactions(query);
+    const result = await XGateService.getAdminBankTransactions(req.query);
     return ApiResponse.success(res, {
-      message: 'Tải danh sách giao dịch xGate thành công',
-      data: result?.data || result
+      message: 'Tải danh sách giao dịch ngân hàng thành công',
+      data: result
     });
   }),
 
   /**
-   * Admin bấm nút quét đối soát tất cả đơn hàng đang chờ
+   * Admin bấm nút đồng bộ phân trang toàn kỳ & đối soát xGate
    */
   syncXGate: asyncHandler(async (_req, res) => {
     const result = await XGateService.reconcileIncomingTransactions();
     return ApiResponse.success(res, {
       message: result.message,
       data: result
+    });
+  }),
+
+  /**
+   * Admin đối soát thủ công một dòng giao dịch ngân hàng (AMBIGUOUS / UNMATCHED / AMOUNT_MISMATCH)
+   */
+  resolveBankTransaction: asyncHandler(async (req, res) => {
+    const data = await XGateService.resolveBankTransaction(req.user.id, req.params.id, req.body || {});
+    return ApiResponse.success(res, {
+      message: 'Cập nhật kết quả đối soát giao dịch thành công',
+      data
     });
   })
 };

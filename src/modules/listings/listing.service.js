@@ -3,6 +3,25 @@ import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
 import { evaluateListingWithJev } from '../../shared/utils/jev.js';
 import { broadcastEvent, emitToUser } from '../../config/socket.js';
+import { buildDateInVnTz } from '../discovery/timeWindow.js';
+import { DiscoveryService } from '../discovery/discovery.service.js';
+import { blocksAllSales, blocksCashOrders, blocksNewListings, openPartnerSalesWhere } from '../../shared/utils/partnerSales.js';
+
+function resolveNormalizedPickupDatetimes(startStr, endStr, expiryAt) {
+  const exp = new Date(expiryAt);
+  let startDt = buildDateInVnTz(exp, startStr, 0) || new Date();
+  let endDt = buildDateInVnTz(exp, endStr, 0) || exp;
+
+  if (endDt <= startDt) {
+    // Ca qua nửa đêm (ví dụ 22:00 - 00:30 hôm sau)
+    endDt = new Date(endDt.getTime() + 24 * 3600000);
+    if (exp.getTime() < startDt.getTime()) {
+      startDt = new Date(startDt.getTime() - 24 * 3600000);
+      endDt = new Date(endDt.getTime() - 24 * 3600000);
+    }
+  }
+  return { startDt, endDt };
+}
 
 // Haversine distance calculator between 2 points (lat, lng) in km
 function calculateDistance(lat1, lon1, lat2, lon2) {
@@ -25,44 +44,87 @@ export const ListingService = {
    */
   async createListing(userId, data) {
     const partnerProfile = await prisma.partnerProfile.findUnique({
-      where: { userId }
+      where: { userId },
+      include: {
+        branches: {
+          where: { isActive: true },
+          orderBy: [{ isHeadquarters: 'desc' }, { createdAt: 'asc' }]
+        }
+      }
     });
 
     if (!partnerProfile || partnerProfile.verificationStatus !== 'VERIFIED') {
       throw ApiError.forbidden('Chỉ đối tác đã được xác thực (VERIFIED) mới có quyền đăng món ăn');
     }
 
-    const lat = data.lat !== undefined ? data.lat : Number(partnerProfile.lat);
-    const lng = data.lng !== undefined ? data.lng : Number(partnerProfile.lng);
-    const geohash = ngeohash.encode(lat, lng, 7);
-    const pickupAddress = data.pickupAddress || partnerProfile.address;
+    if (blocksNewListings(partnerProfile)) {
+      throw ApiError.forbidden(`Cửa hàng đang bị tạm đình chỉ quyền đăng bán sau hậu kiểm: ${partnerProfile.suspendedReason || 'Liên hệ BQT'}`);
+    }
 
-    // Chấm điểm và phân loại rủi ro thông minh bằng AI Jev
+    let selectedBranch = null;
+    if (data.branchId) {
+      selectedBranch = partnerProfile.branches?.find((b) => b.id === data.branchId) || null;
+      if (!selectedBranch) {
+        throw ApiError.badRequest('Chi nhánh được chọn không hợp lệ hoặc không thuộc cửa hàng của bạn');
+      }
+    } else if (partnerProfile.branches?.length > 0) {
+      selectedBranch = partnerProfile.branches[0];
+    }
+
+    const lat = data.lat !== undefined ? data.lat : Number(selectedBranch ? selectedBranch.lat : partnerProfile.lat);
+    const lng = data.lng !== undefined ? data.lng : Number(selectedBranch ? selectedBranch.lng : partnerProfile.lng);
+    const geohash = ngeohash.encode(lat, lng, 7);
+    const pickupAddress = data.pickupAddress || (selectedBranch ? selectedBranch.address : partnerProfile.address);
+
+    // Chấm điểm và phân loại rủi ro thông minh bằng AI Jev (graceful fallback khi JEV gián đoạn)
     const jevEvaluation = await evaluateListingWithJev({
       ...data,
       lat,
       lng
     });
 
+    const { startDt, endDt } = resolveNormalizedPickupDatetimes(
+      data.pickupStartTime,
+      data.pickupEndTime,
+      data.expiryAt
+    );
+
+    const floorPrice =
+      data.floorPrice !== undefined
+        ? Number(data.floorPrice)
+        : Math.max(1000, Math.round(Number(data.discountPrice) * Number(partnerProfile.defaultFloorRatio || 0.5)));
+    const discountStep =
+      data.discountStep !== undefined
+        ? Number(data.discountStep)
+        : Number(partnerProfile.defaultDiscountStep || 5000);
+
     const listing = await prisma.listing.create({
       data: {
         partnerId: partnerProfile.id,
+        branchId: selectedBranch ? selectedBranch.id : null,
         title: data.title,
         description: data.description || null,
         category: data.category,
         originalPrice: data.originalPrice,
         discountPrice: data.discountPrice,
+        floorPrice,
+        discountStep,
         quantity: data.quantity,
+        initialQuantity: data.quantity,
         unit: data.unit || 'phần',
         expiryAt: new Date(data.expiryAt),
-        pickupStartTime: new Date(), // Storing datetime or keeping default
-        pickupEndTime: new Date(data.expiryAt),
+        pickupStartTime: startDt,
+        pickupEndTime: endDt,
         pickupAddress,
         lat,
         lng,
         geohash,
         imageUrls: data.imageUrls,
         safetyNotes: data.safetyNotes || null,
+        isVegetarianVerified: Boolean(data.isVegetarianVerified),
+        allergenInfo: data.allergenInfo || { verified: false, freeFrom: [], contains: [] },
+        pickupTimezone: partnerProfile.timezone || 'Asia/Ho_Chi_Minh',
+        pickupScheduleConfirmed: true,
         status: 'AVAILABLE',
         urgencyScore: jevEvaluation.urgencyScore,
         wasteRisk: jevEvaluation.wasteRisk,
@@ -71,7 +133,8 @@ export const ListingService = {
           pickupEndTimeStr: data.pickupEndTime,
           shouldDeepDiscount: jevEvaluation.shouldDeepDiscount,
           confidence: jevEvaluation.confidence,
-          aiModel: jevEvaluation.modelUsed || 'jev-1.13.0'
+          aiModel: jevEvaluation.modelUsed || 'jev-1.13.0',
+          aiStatus: jevEvaluation.aiStatus || 'OK'
         }
       },
       include: {
@@ -171,6 +234,20 @@ export const ListingService = {
 
     const updateData = { ...data };
 
+    if (data.branchId) {
+      const branch = await prisma.partnerBranch.findFirst({
+        where: { id: data.branchId, partnerId: listing.partnerId, isActive: true }
+      });
+      if (!branch) {
+        throw ApiError.badRequest('Chi nhánh được chọn không hợp lệ hoặc không thuộc cửa hàng của bạn');
+      }
+      updateData.branchId = branch.id;
+      if (!data.pickupAddress) updateData.pickupAddress = branch.address;
+      if (data.lat === undefined) updateData.lat = Number(branch.lat);
+      if (data.lng === undefined) updateData.lng = Number(branch.lng);
+      updateData.geohash = ngeohash.encode(Number(updateData.lat ?? branch.lat), Number(updateData.lng ?? branch.lng), 7);
+    }
+
     if (data.expiryAt) {
       updateData.expiryAt = new Date(data.expiryAt);
     }
@@ -178,12 +255,61 @@ export const ListingService = {
       updateData.geohash = ngeohash.encode(data.lat, data.lng, 7);
     }
 
-    if (data.pickupStartTime || data.pickupEndTime) {
+    if (data.pickupStartTime || data.pickupEndTime || data.expiryAt) {
+      const startStr = data.pickupStartTime || listing.metadata?.pickupStartTimeStr || '18:00';
+      const endStr = data.pickupEndTime || listing.metadata?.pickupEndTimeStr || '21:30';
+      const expTarget = data.expiryAt || listing.expiryAt;
+      const { startDt, endDt } = resolveNormalizedPickupDatetimes(startStr, endStr, expTarget);
+      updateData.pickupStartTime = startDt;
+      updateData.pickupEndTime = endDt;
+      updateData.pickupScheduleConfirmed = true;
       updateData.metadata = {
         ...(listing.metadata || {}),
-        pickupStartTimeStr: data.pickupStartTime || listing.metadata?.pickupStartTimeStr,
-        pickupEndTimeStr: data.pickupEndTime || listing.metadata?.pickupEndTimeStr
+        pickupStartTimeStr: startStr,
+        pickupEndTimeStr: endStr
       };
+    }
+
+    // Kiểm tra đổi giờ đóng nhận khi đã có đơn giữ chỗ -> đánh dấu cảnh báo xung đột cho đơn hiện hành (Spec 6.1)
+    if (data.pickupEndTime || data.expiryAt) {
+      await prisma.order.updateMany({
+        where: {
+          listingId: id,
+          status: { in: ['PENDING', 'AWAITING_PAYMENT', 'PAID', 'ACCEPTED', 'PREPARING', 'READY'] }
+        },
+        data: { pickupDeadlineWarning: true }
+      });
+    }
+
+    // Nếu thay đổi hạn dùng, giá, giá sàn hoặc số lượng -> tăng version & vô hiệu đề xuất chờ duyệt cũ
+    const criticalFieldChanged =
+      data.expiryAt !== undefined ||
+      data.discountPrice !== undefined ||
+      data.floorPrice !== undefined ||
+      data.discountStep !== undefined ||
+      data.quantity !== undefined ||
+      data.pickupEndTime !== undefined;
+
+    if (criticalFieldChanged) {
+      updateData.version = { increment: 1 };
+      await prisma.rescueProposal.updateMany({
+        where: { listingId: id, status: 'PENDING' },
+        data: { status: 'SUPERSEDED' }
+      });
+    }
+
+    if (data.quantity !== undefined && Number(data.quantity) > Number(listing.quantity)) {
+      await prisma.listingInventoryAdjustment.create({
+        data: {
+          listingId: id,
+          type: 'RESTOCK',
+          beforeQty: listing.quantity,
+          deltaQty: Number(data.quantity) - Number(listing.quantity),
+          afterQty: Number(data.quantity),
+          actorId: userId,
+          note: 'Đối tác bổ sung tồn kho'
+        }
+      });
     }
 
     // Nếu thay đổi hạn dùng, giá hoặc số lượng -> gọi Jev đánh giá lại
@@ -209,6 +335,16 @@ export const ListingService = {
     delete updateData.pickupStartTime;
     delete updateData.pickupEndTime;
 
+    // Re-assign normalized dates because delete removed string inputs; restore Date objects if computed
+    if (data.pickupStartTime || data.pickupEndTime || data.expiryAt) {
+      const startStr = data.pickupStartTime || listing.metadata?.pickupStartTimeStr || '18:00';
+      const endStr = data.pickupEndTime || listing.metadata?.pickupEndTimeStr || '21:30';
+      const expTarget = data.expiryAt || listing.expiryAt;
+      const { startDt, endDt } = resolveNormalizedPickupDatetimes(startStr, endStr, expTarget);
+      updateData.pickupStartTime = startDt;
+      updateData.pickupEndTime = endDt;
+    }
+
     const updated = await prisma.listing.update({
       where: { id },
       data: updateData,
@@ -228,9 +364,9 @@ export const ListingService = {
   },
 
   /**
-   * Bật/Tắt trạng thái hiển thị
+   * Bật/Tắt trạng thái hiển thị của quán
    */
-  async toggleStatus(userId, id, status, isAdmin = false) {
+  async toggleStatus(userId, id, status) {
     const listing = await prisma.listing.findUnique({
       where: { id },
       include: { partner: true }
@@ -240,17 +376,261 @@ export const ListingService = {
       throw ApiError.notFound('Không tìm thấy món ăn');
     }
 
-    if (!isAdmin && listing.partner.userId !== userId) {
+    if (listing.partner.userId !== userId) {
       throw ApiError.forbidden('Bạn không có quyền thay đổi trạng thái món ăn này');
+    }
+
+    if (['AVAILABLE', 'EXPIRING_SOON'].includes(status)) {
+      if (listing.hiddenByAdmin) {
+        throw ApiError.forbidden(
+          `Món ăn này đã bị Ban Quản Trị gỡ (${listing.adminTakedownPublicReason || 'vi phạm chính sách'}). Bạn không thể tự mở bán lại.`
+        );
+      }
+      if (listing.safetySuspended) {
+        throw ApiError.forbidden(
+          'Món ăn đang bị đình chỉ do sự cố an toàn thực phẩm. Vui lòng chờ Ban Quản Trị thẩm định xong.'
+        );
+      }
+      if (blocksAllSales(listing.partner)) {
+        throw ApiError.forbidden('Cửa hàng đang bị tạm đình chỉ sau hậu kiểm, không thể mở bán lại.');
+      }
+    }
+
+    const toggleData = { status, version: { increment: 1 } };
+    if (status === 'UNAVAILABLE' || status === 'EXPIRED' || status === 'SOLD_OUT') {
+      toggleData.boostedUntil = null;
     }
 
     const updated = await prisma.listing.update({
       where: { id },
-      data: { status }
+      data: toggleData
     });
 
     broadcastEvent('LISTING_UPDATED', { id: updated.id, action: 'STATUS_CHANGED', status });
     return updated;
+  },
+
+  /**
+   * Admin: Gỡ lô món ăn theo quyền quản trị (lưu lý do công khai, ghi chú nội bộ, optimistic version, audit log)
+   */
+  async adminTakedownListing(adminId, id, { reasonCode, publicReason, internalNote, expectedVersion }) {
+    if (!reasonCode || !publicReason || !publicReason.trim()) {
+      throw ApiError.badRequest('Vui lòng chọn mã lý do và nhập lý do công khai gửi quán');
+    }
+
+    const existing = await prisma.listing.findUnique({
+      where: { id },
+      include: { partner: true }
+    });
+
+    if (!existing) {
+      throw ApiError.notFound('Không tìm thấy lô món ăn');
+    }
+
+    if (existing.hiddenByAdmin) {
+      throw ApiError.conflict('Lô món ăn này đã được gỡ bởi quản trị viên trước đó');
+    }
+
+    const versionToCheck = expectedVersion !== undefined ? Number(expectedVersion) : existing.version;
+    const now = new Date();
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.listing.updateMany({
+        where: {
+          id,
+          hiddenByAdmin: false,
+          version: versionToCheck
+        },
+        data: {
+          status: 'UNAVAILABLE',
+          hiddenByAdmin: true,
+          boostedUntil: null,
+          adminTakedownReasonCode: reasonCode,
+          adminTakedownPublicReason: publicReason.trim(),
+          adminTakedownInternalNote: internalNote ? internalNote.trim() : null,
+          adminTakedownBy: adminId,
+          adminTakedownAt: now,
+          version: { increment: 1 }
+        }
+      });
+
+      if (claimed.count !== 1) {
+        throw ApiError.conflict(
+          'Lô món ăn vừa được xử lý bởi quản trị viên khác hoặc đã thay đổi trạng thái. Vui lòng tải lại.'
+        );
+      }
+
+      const fresh = await tx.listing.findUnique({
+        where: { id },
+        include: { partner: { select: { id: true, userId: true, businessName: true } } }
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: adminId,
+          action: 'LISTING_ADMIN_TAKEDOWN',
+          targetType: 'LISTING',
+          targetId: id,
+          beforeData: {
+            status: existing.status,
+            hiddenByAdmin: existing.hiddenByAdmin,
+            version: existing.version
+          },
+          afterData: {
+            status: fresh.status,
+            hiddenByAdmin: true,
+            reasonCode,
+            publicReason: publicReason.trim(),
+            version: fresh.version
+          },
+          reason: publicReason.trim(),
+          metadata: { internalNote: internalNote ? internalNote.trim() : null }
+        }
+      }).catch(() => {});
+
+      await tx.notification.create({
+        data: {
+          userId: existing.partner.userId,
+          type: 'SYSTEM',
+          title: `Lô món "${existing.title}" đã bị gỡ khỏi sàn`,
+          message: `Quản trị viên đã tạm gỡ món "${existing.title}". Lý do: ${publicReason.trim()}. Bạn không thể tự mở lại cho đến khi BQT kiểm tra và khôi phục.`,
+          payload: {
+            listingId: id,
+            reasonCode,
+            actionUrl: '/partner/listings'
+          }
+        }
+      });
+
+      return fresh;
+    });
+
+    broadcastEvent('LISTING_UPDATED', { id: updated.id, action: 'ADMIN_TAKEDOWN', status: 'UNAVAILABLE' });
+    return updated;
+  },
+
+  /**
+   * Admin: Khôi phục quyền hiển thị của Admin (chỉ gỡ hiddenByAdmin, kiểm tra lại ATTP, hạn, tồn, trạng thái quán và đơn đang mở)
+   */
+  async adminRestoreListing(adminId, id, { note, expectedVersion } = {}) {
+    const existing = await prisma.listing.findUnique({
+      where: { id },
+      include: { partner: true }
+    });
+
+    if (!existing) {
+      throw ApiError.notFound('Không tìm thấy lô món ăn');
+    }
+
+    const versionToCheck = expectedVersion !== undefined ? Number(expectedVersion) : existing.version;
+    const now = new Date();
+    const twoHoursLater = new Date(now.getTime() + 2 * 3600000);
+
+    const [activeSafetyReportsCount, openOrders] = await Promise.all([
+      prisma.foodSafetyReport.count({
+        where: { listingId: id, status: { in: ['OPEN', 'REVIEWING'] } }
+      }),
+      prisma.order.findMany({
+        where: {
+          listingId: id,
+          status: { in: ['PENDING', 'AWAITING_PAYMENT', 'PAID', 'ACCEPTED', 'PREPARING', 'READY', 'HANDED_OVER'] }
+        },
+        select: { id: true, orderNumber: true, status: true }
+      })
+    ]);
+
+    const remainingBlockers = [];
+    if (existing.safetySuspended || activeSafetyReportsCount > 0) {
+      remainingBlockers.push({ code: 'SAFETY_SUSPENDED', label: 'Đình chỉ ATTP (Chờ màn Sự cố ATTP giải quyết)' });
+    }
+    if (new Date(existing.expiryAt) <= now) {
+      remainingBlockers.push({ code: 'EXPIRED', label: 'Hết hạn sử dụng' });
+    }
+    if (existing.quantity <= 0) {
+      remainingBlockers.push({ code: 'SOLD_OUT', label: 'Hết tồn kho' });
+    }
+    if (existing.partner?.isOpen === false) {
+      remainingBlockers.push({ code: 'PARTNER_CLOSED', label: 'Quán đang tạm ngừng mở cửa' });
+    }
+    if (blocksAllSales(existing.partner)) {
+      remainingBlockers.push({ code: 'PARTNER_SUSPENDED', label: 'Quán đang bị đình chỉ hậu kiểm' });
+    }
+
+    let targetStatus = existing.status;
+    if (remainingBlockers.length === 0) {
+      targetStatus = new Date(existing.expiryAt) <= twoHoursLater ? 'EXPIRING_SOON' : 'AVAILABLE';
+    } else if (remainingBlockers.some((b) => b.code === 'EXPIRED')) {
+      targetStatus = 'EXPIRED';
+    } else if (remainingBlockers.some((b) => b.code === 'SOLD_OUT')) {
+      targetStatus = 'SOLD_OUT';
+    } else if (remainingBlockers.some((b) => b.code === 'SAFETY_SUSPENDED')) {
+      targetStatus = 'UNAVAILABLE';
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.listing.updateMany({
+        where: { id, version: versionToCheck },
+        data: {
+          hiddenByAdmin: false,
+          status: targetStatus,
+          version: { increment: 1 }
+        }
+      });
+
+      if (claimed.count !== 1) {
+        throw ApiError.conflict('Lô món ăn vừa thay đổi trạng thái (có thể từ màn ATTP hoặc đối tác). Vui lòng tải lại.');
+      }
+
+      const fresh = await tx.listing.findUnique({ where: { id } });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: adminId,
+          action: 'LISTING_ADMIN_RESTORE',
+          targetType: 'LISTING',
+          targetId: id,
+          beforeData: {
+            status: existing.status,
+            hiddenByAdmin: existing.hiddenByAdmin,
+            version: existing.version
+          },
+          afterData: {
+            status: fresh.status,
+            hiddenByAdmin: false,
+            remainingBlockers: remainingBlockers.map((b) => b.code),
+            version: fresh.version
+          },
+          reason: note?.trim() || 'Gỡ rào cản Admin đối với lô món ăn'
+        }
+      }).catch(() => {});
+
+      await tx.notification.create({
+        data: {
+          userId: existing.partner.userId,
+          type: 'SYSTEM',
+          title: `Cập nhật kiểm duyệt món "${existing.title}"`,
+          message:
+            remainingBlockers.length === 0
+              ? `Ban Quản Trị đã khôi phục quyền hiển thị cho món "${existing.title}".`
+              : `Ban Quản Trị đã gỡ lệnh ẩn Admin cho món "${existing.title}", nhưng món vẫn chưa mở bán do: ${remainingBlockers.map((b) => b.label).join(', ')}.`,
+          payload: {
+            listingId: id,
+            actionUrl: '/partner/listings'
+          }
+        }
+      });
+
+      return fresh;
+    });
+
+    broadcastEvent('LISTING_UPDATED', { id: updated.id, action: 'ADMIN_RESTORE', status: updated.status });
+    return {
+      listing: updated,
+      restoredToSale: remainingBlockers.length === 0,
+      remainingBlockers,
+      openOrdersCount: openOrders.length,
+      openOrders: openOrders.slice(0, 10)
+    };
   },
 
   /**
@@ -284,129 +664,22 @@ export const ListingService = {
   /**
    * Khách hàng: Tìm kiếm và khám phá món ăn lân cận tối ưu Geohash
    */
-  async getPublicListings({
-    search,
-    category,
-    lat,
-    lng,
-    radiusKm = 5,
-    urgentOnly,
-    sortBy = 'EXPIRY',
-    page = 1,
-    limit = 12
-  } = {}) {
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 12;
-    const skip = (pageNum - 1) * limitNum;
-
-    const where = {
-      status: urgentOnly ? 'EXPIRING_SOON' : { in: ['AVAILABLE', 'EXPIRING_SOON'] },
-      expiryAt: { gt: new Date() }
-    };
-
-    if (category) {
-      where.category = category;
-    }
-
-    const andConditions = [];
-
-    if (search) {
-      andConditions.push({
-        OR: [
-          { title: { contains: search } },
-          { description: { contains: search } },
-          { partner: { businessName: { contains: search } } }
-        ]
-      });
-    }
-
-    const latNum = lat !== undefined && lat !== null && lat !== '' ? Number(lat) : undefined;
-    const lngNum = lng !== undefined && lng !== null && lng !== '' ? Number(lng) : undefined;
-    const radiusNum = Number(radiusKm) || 5;
-
-    // Geohash filtering: include current cell and all 8 neighbors to avoid edge-of-cell cutoffs
-    if (latNum !== undefined && lngNum !== undefined && !isNaN(latNum) && !isNaN(lngNum)) {
-      const precision = radiusNum <= 1 ? 6 : radiusNum <= 5 ? 5 : 4;
-      const geohashPrefix = ngeohash.encode(latNum, lngNum, precision);
-      const neighbors = [geohashPrefix, ...ngeohash.neighbors(geohashPrefix)];
-      andConditions.push({
-        OR: neighbors.map((p) => ({ geohash: { startsWith: p } }))
-      });
-    }
-
-    if (andConditions.length > 0) {
-      where.AND = andConditions;
-    }
-
-    let orderBy = [{ expiryAt: 'asc' }];
-    if (sortBy === 'PRICE_ASC') orderBy = [{ discountPrice: 'asc' }];
-    if (sortBy === 'PRICE_DESC') orderBy = [{ discountPrice: 'desc' }];
-    if (sortBy === 'URGENCY') orderBy = [{ urgencyScore: 'desc' }, { expiryAt: 'asc' }];
-    if (sortBy === 'NEWEST') orderBy = [{ createdAt: 'desc' }];
-
-    const [listings, total] = await Promise.all([
-      prisma.listing.findMany({
-        where,
-        skip,
-        take: limitNum,
-        orderBy,
-        include: {
-          partner: {
-            select: {
-              id: true,
-              businessName: true,
-              address: true,
-              foodSafetyCertUrl: true,
-              phone: true,
-              lat: true,
-              lng: true
-            }
-          }
-        }
-      }),
-      prisma.listing.count({ where })
-    ]);
-
-    const formattedListings = listings.map((l) => {
-      let distanceKm = undefined;
-      if (latNum !== undefined && lngNum !== undefined && !isNaN(latNum) && !isNaN(lngNum)) {
-        distanceKm = calculateDistance(latNum, lngNum, Number(l.lat), Number(l.lng));
-      }
-      return {
-        id: l.id,
-        partnerId: l.partnerId,
-        partnerName: l.partner.businessName,
-        partnerAddress: l.pickupAddress || l.partner.address,
-        foodSafetyCertUrl: l.partner.foodSafetyCertUrl,
-        title: l.title,
-        description: l.description || '',
-        category: l.category,
-        originalPrice: Number(l.originalPrice),
-        discountPrice: Number(l.discountPrice),
-        quantity: l.quantity,
-        unit: l.unit,
-        expiryAt: l.expiryAt.toISOString(),
-        pickupStartTime: l.metadata?.pickupStartTimeStr || '18:00',
-        pickupEndTime: l.metadata?.pickupEndTimeStr || '21:30',
-        pickupAddress: l.pickupAddress,
-        lat: Number(l.lat),
-        lng: Number(l.lng),
-        distanceKm,
-        imageUrls: l.imageUrls,
-        safetyNotes: l.safetyNotes || '',
-        status: l.status,
-        urgencyScore: l.urgencyScore,
-        wasteRisk: l.wasteRisk,
-        createdAt: l.createdAt.toISOString()
-      };
-    });
-
+  async getPublicListings(query = {}, user = null) {
+    const feed = await DiscoveryService.getFeed(
+      {
+        ...query,
+        sortBy: query.sortBy || 'EXPIRY',
+        surface: query.surface || 'SEARCH',
+        skipLog: true
+      },
+      user
+    );
     return {
-      listings: formattedListings,
-      total,
-      page: pageNum,
-      limit: limitNum,
-      totalPages: Math.ceil(total / limitNum)
+      listings: feed.items,
+      total: feed.meta.total,
+      page: feed.meta.page,
+      limit: feed.meta.limit,
+      totalPages: feed.meta.totalPages
     };
   },
 
@@ -417,6 +690,7 @@ export const ListingService = {
     const l = await prisma.listing.findUnique({
       where: { id },
       include: {
+        branch: true,
         partner: {
           select: {
             id: true,
@@ -426,7 +700,12 @@ export const ListingService = {
             foodSafetyCertUrl: true,
             phone: true,
             lat: true,
-            lng: true
+            lng: true,
+            isOpen: true,
+            isSuspended: true,
+            suspendedScope: true,
+            receivable: { select: { debtBalance: true, debtLimit: true } },
+            verificationStatus: true
           }
         }
       }
@@ -441,13 +720,29 @@ export const ListingService = {
       distanceKm = calculateDistance(userLat, userLng, Number(l.lat), Number(l.lng));
     }
 
+    const now = new Date();
+    const blockReasons = [];
+    if (l.hiddenByAdmin) blockReasons.push('ADMIN_HIDDEN');
+    if (l.safetySuspended) blockReasons.push('SAFETY_SUSPENDED');
+    if (blocksAllSales(l.partner)) blockReasons.push('PARTNER_SUSPENDED');
+    if (l.partner?.isOpen === false || l.branch?.isOpen === false) blockReasons.push('PARTNER_CLOSED');
+    if (l.partner?.verificationStatus !== 'VERIFIED') blockReasons.push('PARTNER_UNVERIFIED');
+    if (l.quantity <= 0 || l.status === 'SOLD_OUT') blockReasons.push('SOLD_OUT');
+    if (new Date(l.expiryAt) <= now || l.status === 'EXPIRED') blockReasons.push('EXPIRED');
+    if (!['AVAILABLE', 'EXPIRING_SOON'].includes(l.status)) blockReasons.push('UNAVAILABLE');
+
+    const isPurchasable = blockReasons.length === 0;
+
     return {
       id: l.id,
       partnerId: l.partnerId,
-      partnerName: l.partner.businessName,
+      branchId: l.branchId || null,
+      branchName: l.branch?.branchName || null,
+      partnerName: l.branch?.branchName ? `${l.partner.businessName} (${l.branch.branchName})` : l.partner.businessName,
       partnerLicenseNo: l.partner.businessLicenseNo,
-      partnerAddress: l.pickupAddress || l.partner.address,
-      foodSafetyCertUrl: l.partner.foodSafetyCertUrl,
+      partnerAddress: l.pickupAddress || l.branch?.address || l.partner.address,
+      partnerPhone: l.branch?.phone || l.partner.phone,
+      foodSafetyCertUrl: l.branch?.foodSafetyCertUrl || l.partner.foodSafetyCertUrl,
       title: l.title,
       description: l.description || '',
       category: l.category,
@@ -464,7 +759,20 @@ export const ListingService = {
       distanceKm,
       imageUrls: l.imageUrls,
       safetyNotes: l.safetyNotes || '',
+      isVegetarianVerified: Boolean(l.isVegetarianVerified),
+      allergenInfo: l.allergenInfo || { verified: false, freeFrom: [], contains: [] },
+      floorPrice: l.floorPrice ? Number(l.floorPrice) : null,
+      discountStep: l.discountStep ? Number(l.discountStep) : null,
+      version: l.version || 1,
+      boostedUntil: l.boostedUntil ? l.boostedUntil.toISOString() : null,
       status: l.status,
+      hiddenByAdmin: Boolean(l.hiddenByAdmin),
+      safetySuspended: Boolean(l.safetySuspended),
+      partnerIsOpen: Boolean(l.partner?.isOpen && (l.branch ? l.branch.isOpen : true)),
+      partnerIsSuspended: blocksAllSales(l.partner),
+      partnerCashOrdersBlocked: blocksCashOrders(l.partner),
+      isPurchasable,
+      blockReasons: [...new Set(blockReasons)],
       urgencyScore: l.urgencyScore,
       wasteRisk: l.wasteRisk,
       createdAt: l.createdAt.toISOString()
@@ -472,23 +780,43 @@ export const ListingService = {
   },
 
   /**
-   * Admin: Quản lý danh sách tất cả món ăn
+   * Admin: Quản lý danh sách tất cả món ăn (lọc toàn bộ trước phân trang, phân biệt nguyên nhân chặn)
    */
-  async getAdminListings({ search, status, page = 1, limit = 20 } = {}) {
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
+  async getAdminListings({ search, status, category, blockReason, partnerId, page = 1, limit = 20 } = {}) {
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (pageNum - 1) * limitNum;
+    const now = new Date();
 
     const where = {};
     if (status && status !== 'ALL') where.status = status;
-    if (search) {
+    if (category && category !== 'ALL') where.category = category;
+    if (partnerId) where.partnerId = partnerId;
+    if (search && search.trim()) {
+      const q = search.trim();
       where.OR = [
-        { title: { contains: search } },
-        { partner: { businessName: { contains: search } } }
+        { id: { contains: q } },
+        { title: { contains: q } },
+        { partner: { businessName: { contains: q } } }
       ];
     }
+    if (blockReason && blockReason !== 'ALL') {
+      if (blockReason === 'ADMIN_HIDDEN') where.hiddenByAdmin = true;
+      else if (blockReason === 'SAFETY_SUSPENDED') where.safetySuspended = true;
+      else if (blockReason === 'PARTNER_CLOSED') where.partner = { isOpen: false };
+      else if (blockReason === 'PARTNER_SUSPENDED') where.partner = { isSuspended: true };
+      else if (blockReason === 'SOLD_OUT') where.AND = [...(where.AND || []), { OR: [{ status: 'SOLD_OUT' }, { quantity: { lte: 0 } }] }];
+      else if (blockReason === 'EXPIRED') where.AND = [...(where.AND || []), { OR: [{ status: 'EXPIRED' }, { expiryAt: { lte: now } }] }];
+    }
 
-    const [listings, total] = await Promise.all([
+    const [
+      listings,
+      total,
+      globalTotal,
+      globalAvailable,
+      globalExpiring,
+      globalBlocked
+    ] = await Promise.all([
       prisma.listing.findMany({
         where,
         skip,
@@ -497,22 +825,108 @@ export const ListingService = {
         include: {
           partner: {
             select: {
+              id: true,
               businessName: true,
               address: true,
-              phone: true
+              phone: true,
+              isOpen: true,
+              isSuspended: true,
+              verificationStatus: true
             }
           }
         }
       }),
-      prisma.listing.count({ where })
+      prisma.listing.count({ where }),
+      prisma.listing.count(),
+      prisma.listing.count({
+        where: {
+          status: 'AVAILABLE',
+          expiryAt: { gt: now },
+          quantity: { gt: 0 },
+          hiddenByAdmin: false,
+          safetySuspended: false,
+          partner: openPartnerSalesWhere()
+        }
+      }),
+      prisma.listing.count({
+        where: {
+          status: 'EXPIRING_SOON',
+          expiryAt: { gt: now },
+          quantity: { gt: 0 },
+          hiddenByAdmin: false,
+          safetySuspended: false,
+          partner: openPartnerSalesWhere()
+        }
+      }),
+      prisma.listing.count({
+        where: {
+          OR: [{ hiddenByAdmin: true }, { safetySuspended: true }, { status: 'UNAVAILABLE' }]
+        }
+      })
     ]);
 
+    const listingIds = listings.map((l) => l.id);
+    const openOrdersMap = new Map();
+    const activeSafetyMap = new Map();
+
+    if (listingIds.length > 0) {
+      const [openOrders, activeSafety] = await Promise.all([
+        prisma.order.groupBy({
+          by: ['listingId'],
+          where: {
+            listingId: { in: listingIds },
+            status: { in: ['PENDING', 'AWAITING_PAYMENT', 'PAID', 'ACCEPTED', 'PREPARING', 'READY', 'HANDED_OVER'] }
+          },
+          _count: { _all: true }
+        }),
+        prisma.foodSafetyReport.groupBy({
+          by: ['listingId'],
+          where: {
+            listingId: { in: listingIds },
+            status: { in: ['OPEN', 'REVIEWING'] }
+          },
+          _count: { _all: true }
+        })
+      ]);
+      for (const row of openOrders) openOrdersMap.set(row.listingId, row._count._all);
+      for (const row of activeSafety) activeSafetyMap.set(row.listingId, row._count._all);
+    }
+
+    const formatted = listings.map((l) => {
+      const reasons = [];
+      if (l.partner?.isSuspended) reasons.push({ code: 'PARTNER_SUSPENDED', label: 'Quán đình chỉ hậu kiểm' });
+      if (l.partner?.isOpen === false) reasons.push({ code: 'PARTNER_CLOSED', label: 'Quán tạm ngừng' });
+      if (l.hiddenByAdmin) reasons.push({ code: 'ADMIN_HIDDEN', label: 'Admin gỡ' });
+      if (l.safetySuspended) reasons.push({ code: 'SAFETY_SUSPENDED', label: 'Đình chỉ ATTP' });
+      if (l.quantity <= 0 || l.status === 'SOLD_OUT') reasons.push({ code: 'SOLD_OUT', label: 'Hết tồn' });
+      if (new Date(l.expiryAt) <= now || l.status === 'EXPIRED') reasons.push({ code: 'EXPIRED', label: 'Hết hạn' });
+
+      return {
+        ...l,
+        originalPrice: Number(l.originalPrice),
+        discountPrice: Number(l.discountPrice),
+        partnerName: l.partner?.businessName || '',
+        partnerAddress: l.pickupAddress || l.partner?.address || '',
+        pickupStartTime: l.metadata?.pickupStartTimeStr || '18:00',
+        pickupEndTime: l.metadata?.pickupEndTimeStr || '21:30',
+        blockReasons: reasons,
+        openOrdersCount: openOrdersMap.get(l.id) || 0,
+        activeSafetyReportsCount: activeSafetyMap.get(l.id) || 0
+      };
+    });
+
     return {
-      listings,
+      listings: formatted,
       total,
       page: pageNum,
       limit: limitNum,
-      totalPages: Math.ceil(total / limitNum)
+      totalPages: Math.ceil(total / limitNum) || 1,
+      stats: {
+        total: globalTotal,
+        available: globalAvailable,
+        expiringSoon: globalExpiring,
+        blocked: globalBlocked
+      }
     };
   }
 };

@@ -82,13 +82,19 @@ export const optionalAuth = async (req, _res, next) => {
           const user = await UserModel.findById(decoded.id);
           if (user && user.status === 'ACTIVE' && !user.passwordSetupRequired) {
             req.user = user;
+          } else {
+            req.authExpired = true;
           }
+        } else {
+          req.authExpired = true;
         }
       }
     }
   } catch {
-    // Ignore invalid/expired tokens in optionalAuth
     req.user = null;
+    if (req.headers.authorization?.startsWith('Bearer ')) {
+      req.authExpired = true;
+    }
   }
   next();
 };

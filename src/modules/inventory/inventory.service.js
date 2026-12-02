@@ -1,6 +1,7 @@
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
 import { TrustService } from '../trust/trust.service.js';
+import { blocksAllSales, blocksCashOrders, openPartnerSalesWhere } from '../../shared/utils/partnerSales.js';
 import { emitToUser, emitToPartner } from '../../config/socket.js';
 
 export const InventoryService = {
@@ -8,19 +9,50 @@ export const InventoryService = {
    * Giữ hàng nguyên tử (Atomic Inventory Reservation)
    * Ngăn chặn race condition khi nhiều người cùng giữ món cuối
    */
-  async reserveStock(tx, { listingId, quantity, orderId, reservationMinutes = 30 }) {
+  async reserveStock(tx, { listingId, quantity, orderId, isCashPayment = false, reservationMinutes = 30 }) {
     const qty = Number(quantity);
     if (!Number.isSafeInteger(qty) || qty <= 0) {
       throw ApiError.badRequest('Số lượng đặt giữ phải lớn hơn 0');
     }
 
-    // 1. Kiểm tra tồn kho listing
+    // 1. Kiểm tra tồn kho và điều kiện mở bán của listing & partner
     const listing = await tx.listing.findUnique({
-      where: { id: listingId }
+      where: { id: listingId },
+      include: {
+        branch: {
+          select: { id: true, branchName: true, isOpen: true, isActive: true }
+        },
+        partner: {
+          select: {
+            id: true,
+            verificationStatus: true,
+            isOpen: true,
+            isSuspended: true,
+            suspendedScope: true,
+            receivable: { select: { debtBalance: true, debtLimit: true } }
+          }
+        }
+      }
     });
 
     if (!listing) {
       throw ApiError.notFound('Không tìm thấy sản phẩm');
+    }
+
+    if (listing.hiddenByAdmin || listing.safetySuspended) {
+      throw ApiError.badRequest('Món ăn này hiện đang bị gỡ hoặc tạm đình chỉ an toàn thực phẩm, không thể đặt giữ mới');
+    }
+
+    if (!listing.partner || listing.partner.verificationStatus !== 'VERIFIED' || listing.partner.isOpen === false || blocksAllSales(listing.partner)) {
+      throw ApiError.badRequest('Cửa hàng hiện đang tạm ngừng nhận đơn mới');
+    }
+
+    if (listing.branch && (listing.branch.isOpen === false || listing.branch.isActive === false)) {
+      throw ApiError.badRequest(`Chi nhánh "${listing.branch.branchName}" hiện đang tạm ngừng nhận đơn mới`);
+    }
+
+    if (isCashPayment && blocksCashOrders(listing.partner)) {
+      throw ApiError.badRequest('Quán đang tạm ngừng nhận COD. Vui lòng chọn thanh toán trực tuyến.');
     }
 
     if (listing.status !== 'AVAILABLE' && listing.status !== 'EXPIRING_SOON') {
@@ -44,7 +76,10 @@ export const InventoryService = {
         id: listingId,
         quantity: listing.quantity,
         status: listing.status,
-        expiryAt: { gt: new Date() }
+        hiddenByAdmin: false,
+        safetySuspended: false,
+        expiryAt: { gt: new Date() },
+        partner: openPartnerSalesWhere({ cash: isCashPayment })
       },
       data: {
         quantity: remainingQty,
@@ -70,12 +105,23 @@ export const InventoryService = {
       }
     });
 
+    await tx.listingInventoryAdjustment.create({
+      data: {
+        listingId,
+        type: 'RESERVE',
+        beforeQty: listing.quantity,
+        deltaQty: -qty,
+        afterQty: remainingQty,
+        note: `Giữ tồn cho đơn ${orderId || 'pending'}`
+      }
+    });
+
     return reservation;
   },
 
   /**
    * Trả lại tồn kho (Release Reservation)
-   * Nếu sản phẩm đã hết date trong lúc giữ, KHÔNG đưa về AVAILABLE mà mark EXPIRED!
+   * Nếu sản phẩm đã hết date hoặc quá giờ nhận trong lúc giữ, KHÔNG đưa về AVAILABLE mà mark EXPIRED!
    */
   async releaseReservation(tx, reservationId, note = 'Giải phóng giữ món') {
     const res = await tx.inventoryReservation.findUnique({
@@ -99,25 +145,49 @@ export const InventoryService = {
 
     if (released.count !== 1) return null;
 
-    // Kiểm tra date của sản phẩm
+    // Kiểm tra date và hạn nhận của sản phẩm (Spec 6.1)
     const now = new Date();
-    const isListingExpired = new Date(res.listing.expiryAt) <= now;
+    const isPastCutoff =
+      new Date(res.listing.expiryAt) <= now ||
+      (res.listing.pickupEndTime && new Date(res.listing.pickupEndTime) <= now);
 
-    if (isListingExpired) {
-      // Hàng đã hết date trong lúc giữ -> không bán nữa, đánh dấu EXPIRED
+    if (isPastCutoff) {
+      // Hàng đã hết date hoặc quá giờ đóng nhận -> thuộc tồn cuối ca, không quay lại feed
       await tx.listing.update({
         where: { id: res.listingId },
         data: {
-          status: 'EXPIRED'
+          status: 'EXPIRED',
+          boostedUntil: null
+        }
+      });
+      await tx.listingInventoryAdjustment.create({
+        data: {
+          listingId: res.listingId,
+          type: 'REVOKE',
+          beforeQty: res.listing.quantity,
+          deltaQty: 0,
+          afterQty: res.listing.quantity,
+          note: `${note} (quá hạn nhận -> không quay lại feed)`
         }
       });
     } else {
-      // Hàng còn date -> hoàn lại số lượng khả dụng
+      // Hàng còn date và còn giờ nhận -> hoàn lại số lượng khả dụng
+      const restoredQty = Number(res.listing.quantity) + Number(res.quantity);
       await tx.listing.update({
         where: { id: res.listingId },
         data: {
           quantity: { increment: res.quantity },
           status: 'AVAILABLE'
+        }
+      });
+      await tx.listingInventoryAdjustment.create({
+        data: {
+          listingId: res.listingId,
+          type: 'RELEASE',
+          beforeQty: res.listing.quantity,
+          deltaQty: res.quantity,
+          afterQty: restoredQty,
+          note
         }
       });
     }

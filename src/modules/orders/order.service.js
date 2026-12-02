@@ -4,7 +4,10 @@ import { emitToUser, emitToPartner } from '../../config/socket.js';
 import { OrderStateMachine } from './orderStateMachine.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { LedgerService } from '../ledger/ledger.service.js';
+import { FINANCE_TX_OPTIONS } from '../ledger/partnerWalletPolicy.js';
 import { TrustService } from '../trust/trust.service.js';
+import { DiscoveryService } from '../discovery/discovery.service.js';
+import { AdminStatsService } from '../admin/admin.service.js';
 import { randomInt, randomUUID } from 'node:crypto';
 
 function isPeakShippingHour(date = new Date()) {
@@ -98,8 +101,27 @@ export const OrderService = {
       discountCode,
       pickupTimeWindow,
       customerNotes,
-      customerPhone
+      customerPhone,
+      sourceRequestId,
+      sourceSessionKey,
+      sourceSurface
     } = data;
+
+    // 0. Kiểm tra trạng thái tài khoản & chế độ bảo trì
+    const buyer = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, status: true }
+    });
+    if (!buyer || buyer.status !== 'ACTIVE') {
+      throw ApiError.forbidden('Tài khoản của bạn hiện đang bị tạm khóa hoặc chưa kích hoạt, không thể tạo đơn mới.');
+    }
+
+    const activePolicy = await AdminStatsService.getEffectivePolicy();
+    if (activePolicy.maintenanceMode) {
+      throw ApiError.serviceUnavailable(
+        'Hệ thống đang tạm bảo trì nâng cấp, tạm ngừng tiếp nhận đơn mới. Các đơn hàng đã có vẫn được xử lý bình thường.'
+      );
+    }
 
     // 1. Kiểm tra Trust Level của khách
     const eligibility = await TrustService.checkReservationEligibility(userId);
@@ -118,10 +140,8 @@ export const OrderService = {
 
     // 2. ACID Transaction
     const newOrder = await prisma.$transaction(async (tx) => {
-      // a. Lấy fee rule hiện hành
-      const feeRule = await tx.feeRule.findFirst({
-        where: { isActive: true }
-      });
+      // a. Lấy fee rule đang hiệu lực tại thời điểm tạo đơn
+      const feeRule = await AdminStatsService.getEffectiveFeeRule(tx, new Date());
       const feePercent = feeRule ? Number(feeRule.percentage) : 10;
 
       // b. Reserve hàng nguyên tử (chống race condition)
@@ -129,6 +149,7 @@ export const OrderService = {
         listingId,
         quantity,
         orderId: null,
+        isCashPayment,
         reservationMinutes: eligibility.reservationMinutes || 30
       });
 
@@ -166,6 +187,7 @@ export const OrderService = {
           customerId: userId,
           quantity: Number(quantity),
           unitPrice: listing.discountPrice,
+          originalPriceSnapshot: listing.originalPrice,
           merchandiseTotal,
           serviceFee,
           serviceFeePercentage: feePercent,
@@ -187,12 +209,25 @@ export const OrderService = {
           pickupOtp,
           pickupQrCode,
           customerNotes: customerNotes || null,
-          customerPhone: customerPhone || null
+          customerPhone: customerPhone || null,
+          sourceRequestId: sourceRequestId || null,
+          sourceSessionKey: sourceSessionKey || null,
+          sourceSurface: sourceSurface || null
         },
         include: {
           listing: { include: { partner: true } },
           customer: { select: { id: true, fullName: true, phone: true } }
         }
+      });
+
+      // e2. Ghi nhận quy nguồn đơn hàng (1 đơn -> tối đa 1 nguồn gợi ý trong 24h, hoặc DIRECT)
+      await DiscoveryService.attributeOrder(tx, {
+        orderId: order.id,
+        userId,
+        listingId,
+        sessionKey: sourceSessionKey || null,
+        sourceRequestId: sourceRequestId || null,
+        sourceSurface: sourceSurface || null
       });
 
       // f. Gán orderId vào reservation
@@ -360,7 +395,7 @@ export const OrderService = {
       });
 
       return updatedOrder;
-    });
+    }, FINANCE_TX_OPTIONS);
 
     emitToUser(order.customerId, 'ORDER_HANDED_OVER', {
       orderId: order.id,
@@ -458,7 +493,7 @@ export const OrderService = {
       });
 
       return updatedOrder;
-    });
+    }, FINANCE_TX_OPTIONS);
 
     emitToPartner(order.listing.partnerId, 'ORDER_COMPLETED', {
       orderId: order.id,
@@ -1190,6 +1225,9 @@ function formatOrderResponse(o) {
     } : null,
     customerNotes: o.customerNotes,
     cancellationReason: o.cancellationReason,
+    pickupDeadlineWarning: Boolean(o.pickupDeadlineWarning),
+    sourceRequestId: o.sourceRequestId || null,
+    sourceSurface: o.sourceSurface || null,
     createdAt: o.createdAt.toISOString()
   };
 }

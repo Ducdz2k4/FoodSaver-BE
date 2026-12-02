@@ -1,5 +1,13 @@
-import { processChatMessage, streamChatPipeline } from './chat.service.js';
-import { getUserFacts, deleteUserFact, clearSessionMemory, getChatSessionId } from './memory.service.js';
+import { processChatMessage, streamChatPipeline, getTurnStatusByClientTurnId } from './chat.service.js';
+import {
+  getUserFacts,
+  deleteUserFact,
+  clearSessionMemory,
+  getChatSessionId,
+  upsertUserMemories,
+  runMemoryDetectionSkill,
+  getSupportedMemorySchema
+} from './memory.service.js';
 import { ChatSessionService } from './chatSession.service.js';
 import { ApiResponse } from '../../shared/utils/apiResponse.js';
 import { asyncHandler } from '../../shared/utils/asyncHandler.js';
@@ -10,7 +18,7 @@ export const chatController = {
    * Standard JSON completion (Powered by Groq openai/gpt-oss-120b)
    */
   sendMessage: asyncHandler(async (req, res) => {
-    const { message, sessionId } = req.body;
+    const { message, sessionId, location, clientTurnId, action } = req.body;
     const user = req.user || null;
     const userId = user?.id || null;
 
@@ -22,7 +30,11 @@ export const chatController = {
       message: message.trim(),
       userId,
       sessionId,
-      user
+      user,
+      authExpired: Boolean(req.authExpired),
+      clientTurnId: clientTurnId || null,
+      action: action || null,
+      location: location || null
     });
 
     // Bền vững: Lưu turn hội thoại vào Database nếu người dùng đã đăng nhập
@@ -47,7 +59,7 @@ export const chatController = {
    * Server-Sent Events (SSE) Real-Time Streaming completion
    */
   streamMessage: asyncHandler(async (req, res) => {
-    const { message, sessionId } = req.body;
+    const { message, sessionId, location, clientTurnId, action } = req.body;
     const user = req.user || null;
     const userId = user?.id || null;
 
@@ -61,27 +73,45 @@ export const chatController = {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    const streamAbort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        streamAbort.abort();
+      }
+    });
+
     try {
-      const { pipeline, fullReply } = await streamChatPipeline({
+      const { pipeline, fullReply, finishReason, status, turnId } = await streamChatPipeline({
         message: message.trim(),
         userId,
         sessionId,
         user,
+        authExpired: Boolean(req.authExpired),
+        clientTurnId: clientTurnId || null,
+        action: action || null,
+        location: location || null,
+        signal: streamAbort.signal,
         onToken: (tok) => {
-          res.write(`data: ${JSON.stringify({ type: 'token', content: tok })}\n\n`);
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify({ type: 'token', content: tok, turnId: clientTurnId || undefined })}\n\n`);
+          }
         }
       });
 
-      // Stream rich cards and suggestions at the end
-      res.write(`data: ${JSON.stringify({
-        type: 'done',
-        intent: pipeline.intent,
-        richCards: pipeline.richCards,
-        quickSuggestions: pipeline.quickSuggestions,
-        profileContext: pipeline.context.profile
-      })}\n\n`);
-
-      res.end();
+      if (!res.writableEnded) {
+        // Stream rich cards, turn status & finishReason at the end
+        res.write(`data: ${JSON.stringify({
+          type: 'done',
+          intent: pipeline.intent,
+          richCards: pipeline.richCards,
+          quickSuggestions: pipeline.quickSuggestions,
+          profileContext: pipeline.context.profile,
+          turnId,
+          status,
+          finishReason
+        })}\n\n`);
+        res.end();
+      }
 
       // Bền vững: Lưu turn hội thoại vào Database nếu người dùng đã đăng nhập
       if (userId && sessionId) {
@@ -96,9 +126,28 @@ export const chatController = {
       }
     } catch (err) {
       console.error('[Stream Controller Error]:', err.message);
-      res.write(`data: ${JSON.stringify({ type: 'error', error: err.message })}\n\n`);
-      res.end();
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: err.message })}\n\n`);
+        res.end();
+      }
     }
+  }),
+
+  getTurnStatus: asyncHandler(async (req, res) => {
+    const { clientTurnId } = req.params;
+    const sessionId = req.query.sessionId ? String(req.query.sessionId) : undefined;
+    const turn = await getTurnStatusByClientTurnId({
+      userId: req.user?.id || null,
+      sessionId,
+      clientTurnId
+    });
+    if (!turn) {
+      throw ApiError.notFound('Không tìm thấy trạng thái lượt hội thoại này');
+    }
+    return ApiResponse.success(res, {
+      message: 'Lấy trạng thái lượt hội thoại thành công',
+      data: turn
+    });
   }),
 
   /**
@@ -148,8 +197,9 @@ export const chatController = {
    * Get user facts / transparency
    */
   getMemory: asyncHandler(async (req, res) => {
-    const effectiveId = req.user?.id || getChatSessionId(null, req.query.sessionId);
-    const facts = getUserFacts(effectiveId);
+    const userId = req.user?.id || null;
+    const effectiveId = userId || getChatSessionId(null, req.query.sessionId);
+    const facts = await getUserFacts(effectiveId, userId);
     return ApiResponse.success(res, {
       message: 'Lấy danh sách bộ nhớ thành công',
       data: facts
@@ -157,12 +207,80 @@ export const chatController = {
   }),
 
   /**
+   * Get supported memory categories/fields
+   */
+  getMemorySchema: asyncHandler(async (_req, res) => {
+    return ApiResponse.success(res, {
+      message: 'Lấy danh sách danh mục bộ nhớ thành công',
+      data: getSupportedMemorySchema()
+    });
+  }),
+
+  /**
+   * Create or update one or more memory facts
+   */
+  upsertMemory: asyncHandler(async (req, res) => {
+    const userId = req.user?.id || null;
+    const effectiveId = userId || getChatSessionId(null, req.body?.sessionId || req.query.sessionId);
+    const paramKey = req.params?.key;
+    const facts = Array.isArray(req.body?.facts)
+      ? req.body.facts
+      : [
+          {
+            key: paramKey || req.body?.key,
+            value: req.body?.value,
+            label: req.body?.label,
+            category: req.body?.category,
+            source: 'USER_DECLARED'
+          }
+        ];
+
+    const updatedFacts = await upsertUserMemories({ effectiveId, userId, facts });
+    const allFacts = await getUserFacts(effectiveId, userId);
+
+    return ApiResponse.success(res, {
+      message: 'Cập nhật bộ nhớ cá nhân thành công',
+      data: { updatedFacts, allFacts }
+    });
+  }),
+
+  /**
+   * AI Memory Detection Skill API: detect & save personal facts from natural language
+   */
+  extractMemory: asyncHandler(async (req, res) => {
+    const userId = req.user?.id || null;
+    const effectiveId = userId || getChatSessionId(null, req.body?.sessionId);
+    const existingList = await getUserFacts(effectiveId, userId);
+    const existingProfile = Object.fromEntries(existingList.map((f) => [f.key, f.value]));
+
+    const result = await runMemoryDetectionSkill({
+      userId,
+      sessionId: effectiveId,
+      message: req.body.message,
+      existingProfile,
+      useLLM: req.body.useLLM !== false
+    });
+    const allFacts = await getUserFacts(effectiveId, userId);
+
+    return ApiResponse.success(res, {
+      message: result.updatedFacts.length > 0
+        ? `Đã nhận diện và lưu ${result.updatedFacts.length} thông tin cá nhân`
+        : 'Không phát hiện thông tin cá nhân mới cần lưu',
+      data: {
+        updatedFacts: result.updatedFacts,
+        allFacts
+      }
+    });
+  }),
+
+  /**
    * Delete a specific fact
    */
   deleteMemoryKey: asyncHandler(async (req, res) => {
-    const effectiveId = req.user?.id || getChatSessionId(null, req.body?.sessionId);
+    const userId = req.user?.id || null;
+    const effectiveId = userId || getChatSessionId(null, req.body?.sessionId || req.query.sessionId);
     const { key } = req.params;
-    const deleted = deleteUserFact(effectiveId, key);
+    const deleted = await deleteUserFact(effectiveId, key, userId);
     return ApiResponse.success(res, {
       message: 'Xóa ký ức thành công',
       data: { deleted }

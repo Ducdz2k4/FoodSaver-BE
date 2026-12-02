@@ -252,7 +252,7 @@ export const PaymentService = {
           oldStatus: order.status,
           newStatus: updatedOrder.status,
           changedBy: 'PAYMENT_WEBHOOK',
-          note: `Khách đã thanh toán trực tuyến thành công (${Number(amount).toLocaleString('vi-VN')}đ) - Tiền đã vào Escrow an toàn`
+          note: `Khách đã thanh toán trực tuyến thành công (${Number(amount).toLocaleString('vi-VN')}đ) - Giao dịch được bảo vệ an toàn`
         }
       });
 

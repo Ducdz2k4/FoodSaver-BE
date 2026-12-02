@@ -341,11 +341,51 @@ function evaluateLocally(rubric, state) {
     case 'memory_worthiness': {
       let score = 0.2;
 
-      if (normText.includes('di ung') || normText.includes('khong an duoc') || normText.includes('an chay')) {
+      if (
+        normText.includes('di ung') ||
+        normText.includes('khong an duoc') ||
+        normText.includes('an chay') ||
+        normText.includes('ngay ram') ||
+        normText.includes('mung 1') ||
+        normText.includes('mong 1')
+      ) {
         score = 0.95;
-      } else if (normText.includes('xung ho') || normText.includes('anh em') || normText.includes('chi em') || normText.includes('ban minh')) {
+      } else if (
+        normText.includes('xung ho') ||
+        normText.includes('anh em') ||
+        normText.includes('chi em') ||
+        normText.includes('ban minh') ||
+        normText.includes('goi toi la') ||
+        normText.includes('goi minh la')
+      ) {
         score = 0.95;
-      } else if (normText.includes('ngan sach') || normText.includes('moi ngay tieu') || normText.includes('1 thang')) {
+      } else if (
+        normText.includes('thu nhap') ||
+        normText.includes('luong') ||
+        normText.includes('tiet kiem') ||
+        normText.includes('de danh') ||
+        normText.includes('muc tieu') ||
+        normText.includes('ngan sach') ||
+        normText.includes('moi ngay tieu') ||
+        normText.includes('1 thang')
+      ) {
+        score = 0.9;
+      } else if (
+        normText.includes('giam can') ||
+        normText.includes('tang co') ||
+        normText.includes('eat clean') ||
+        normText.includes('da day') ||
+        normText.includes('tieu duong') ||
+        normText.includes('huyet ap') ||
+        normText.includes('khong thich') ||
+        normText.includes('ghet an') ||
+        normText.includes('thich an') ||
+        normText.includes('nha co') ||
+        normText.includes('gia dinh') ||
+        normText.includes('mot minh') ||
+        normText.includes('tu nau') ||
+        normText.includes('hay an ngoai')
+      ) {
         score = 0.85;
       }
 

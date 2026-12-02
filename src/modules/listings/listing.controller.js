@@ -34,8 +34,7 @@ export const ListingController = {
   }),
 
   toggleStatus: asyncHandler(async (req, res) => {
-    const isAdmin = req.user.role === 'ADMIN' || req.user.role === 'SYS_ADMIN';
-    const result = await ListingService.toggleStatus(req.user.id, req.params.id, req.body.status, isAdmin);
+    const result = await ListingService.toggleStatus(req.user.id, req.params.id, req.body.status);
     return ApiResponse.success(res, {
       message: 'Cập nhật trạng thái món ăn thành công',
       data: result
@@ -50,7 +49,7 @@ export const ListingController = {
   }),
 
   getPublicListings: asyncHandler(async (req, res) => {
-    const result = await ListingService.getPublicListings(req.query);
+    const result = await ListingService.getPublicListings(req.query, req.user || null);
     return ApiResponse.success(res, {
       message: 'Lấy danh sách món ăn thành công',
       data: result.listings,
@@ -82,8 +81,27 @@ export const ListingController = {
         total: result.total,
         page: result.page,
         limit: result.limit,
-        totalPages: result.totalPages
+        totalPages: result.totalPages,
+        stats: result.stats
       }
+    });
+  }),
+
+  adminTakedown: asyncHandler(async (req, res) => {
+    const result = await ListingService.adminTakedownListing(req.user.id, req.params.id, req.body);
+    return ApiResponse.success(res, {
+      message: 'Đã gỡ lô món ăn theo quyền quản trị',
+      data: result
+    });
+  }),
+
+  adminRestore: asyncHandler(async (req, res) => {
+    const result = await ListingService.adminRestoreListing(req.user.id, req.params.id, req.body || {});
+    return ApiResponse.success(res, {
+      message: result.restoredToSale
+        ? 'Đã khôi phục quyền mở bán cho lô món ăn'
+        : 'Đã gỡ hạn chế Admin nhưng lô vẫn còn điều kiện chặn khác',
+      data: result
     });
   })
 };

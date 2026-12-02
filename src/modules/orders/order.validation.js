@@ -42,7 +42,10 @@ export const createOrderSchema = {
     discountCode: z.string().trim().max(50).optional(),
     pickupTimeWindow: z.string().trim().min(1, 'Khung giờ hẹn lấy là bắt buộc'),
     customerNotes: z.string().trim().max(255).optional(),
-    customerPhone: z.string().trim().optional()
+    customerPhone: z.string().trim().optional(),
+    sourceRequestId: z.string().trim().max(64).optional(),
+    sourceSessionKey: z.string().trim().max(128).optional(),
+    sourceSurface: z.string().trim().max(20).optional()
   })
 };
 

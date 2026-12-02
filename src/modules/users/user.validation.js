@@ -1,12 +1,16 @@
 import { z } from 'zod';
 
+const RoleEnum = z.enum(['USER', 'ADMIN', 'SYS_ADMIN']);
+const StatusEnum = z.enum(['ACTIVE', 'INACTIVE', 'BANNED']);
+
 export const listUsersSchema = {
   query: z.object({
     page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(10),
     search: z.string().trim().optional(),
-    role: z.enum(['USER', 'PARTNER', 'ADMIN']).optional(),
-    status: z.enum(['ACTIVE', 'INACTIVE', 'BANNED']).optional()
+    role: RoleEnum.optional(),
+    status: StatusEnum.optional(),
+    partnerCapability: z.enum(['NONE', 'PENDING', 'VERIFIED', 'REJECTED']).optional()
   })
 };
 
@@ -22,9 +26,10 @@ export const createUserSchema = {
     email: z.string().trim().email('Email không đúng định dạng'),
     password: z.string().min(6, 'Mật khẩu ít nhất 6 ký tự'),
     phone: z.string().trim().optional(),
-    role: z.enum(['USER', 'PARTNER', 'ADMIN']).default('USER'),
-    status: z.enum(['ACTIVE', 'INACTIVE', 'BANNED']).default('ACTIVE'),
-    address: z.string().optional()
+    role: RoleEnum.default('USER'),
+    status: StatusEnum.default('ACTIVE'),
+    address: z.string().optional(),
+    reason: z.string().trim().optional()
   })
 };
 
@@ -38,8 +43,9 @@ export const updateUserSchema = {
     address: z.string().optional(),
     bio: z.string().max(500).optional(),
     avatar: z.string().url().optional(),
-    role: z.enum(['USER', 'PARTNER', 'ADMIN']).optional(),
-    status: z.enum(['ACTIVE', 'INACTIVE', 'BANNED']).optional()
+    role: RoleEnum.optional(),
+    status: StatusEnum.optional(),
+    reason: z.string().trim().optional()
   })
 };
 
@@ -48,9 +54,8 @@ export const updateStatusSchema = {
     id: z.string().min(1, 'ID người dùng là bắt buộc')
   }),
   body: z.object({
-    status: z.enum(['ACTIVE', 'INACTIVE', 'BANNED'], {
-      required_error: 'Trạng thái là bắt buộc (ACTIVE, INACTIVE, BANNED)'
-    })
+    status: StatusEnum,
+    reason: z.string().trim().optional()
   })
 };
 
@@ -59,8 +64,7 @@ export const updateRoleSchema = {
     id: z.string().min(1, 'ID người dùng là bắt buộc')
   }),
   body: z.object({
-    role: z.enum(['USER', 'PARTNER', 'ADMIN'], {
-      required_error: 'Vai trò là bắt buộc (USER, PARTNER, ADMIN)'
-    })
+    role: RoleEnum,
+    reason: z.string().trim().optional()
   })
 };

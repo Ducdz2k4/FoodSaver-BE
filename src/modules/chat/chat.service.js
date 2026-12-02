@@ -1,22 +1,40 @@
 import { executeJev, stripVN } from './jevEngine.js';
+import { prisma } from '../../config/database.js';
+import { MealPlanService } from '../meal-plans/mealPlan.service.js';
+import {
+  getNow,
+  getVnDateParts,
+  addDaysToIsoDate,
+  formatIsoDateVN,
+  resolveVietnameseDate
+} from './clock.js';
+import { resolveChatLocation } from './locationResolver.js';
 import {
   estimateMinCost,
   searchRescueDeals,
   searchRecipes,
   generateMealSchedule,
   readUserCalendar,
-  writeUserCalendar
+  writeUserCalendar,
+  getOpenAIToolDefinitions,
+  executeChatToolByName
 } from './chatTools.js';
+import { env } from '../../config/env.js';
 import {
   buildContext,
   appendSessionTurn,
-  extractAndSaveMemoryAsync,
+  runMemoryDetectionSkill,
+  getMemoryFieldMeta,
   saveUserFact,
   setSessionState,
   getSessionState,
   getChatSessionId
 } from './memory.service.js';
-import { generateLLMResponse, streamLLMResponse } from './llmClient.js';
+import {
+  generateLLMResponseWithMeta,
+  streamLLMResponseWithMeta
+} from './llmClient.js';
+import { handleRescuePurchaseFlow, isRescuePurchaseQuery } from './purchaseAssistant.js';
 
 function formatVND(n) {
   return (n || 0).toLocaleString('vi-VN') + 'đ';
@@ -31,69 +49,84 @@ function formatDateVN(dateStr) {
   return dateStr;
 }
 
-export function resolveDateFromText(text) {
-  const norm = stripVN(text);
-  const now = new Date('2026-10-04T12:00:00Z');
+export function resolveDateFromText(text, clock = null) {
+  return resolveVietnameseDate(text, { clock });
+}
 
-  if (norm.includes('ngay mai') || norm.includes('ngay tiep theo') || norm.includes('mai')) {
-    const d = new Date(now);
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  }
-  if (norm.includes('ngay kia') || norm.includes('ngay mot')) {
-    const d = new Date(now);
-    d.setDate(d.getDate() + 2);
-    return d.toISOString().slice(0, 10);
-  }
-  if (norm.includes('hom nay') || norm.includes('nay')) {
-    return now.toISOString().slice(0, 10);
-  }
-  const match = norm.match(/(\d{1,2})[\/\-](\d{1,2})/);
-  if (match) {
-    const day = match[1].padStart(2, '0');
-    const month = match[2].padStart(2, '0');
-    return `2026-${month}-${day}`;
-  }
-  const d = new Date(now);
-  d.setDate(d.getDate() + 1);
-  return d.toISOString().slice(0, 10);
+const WORD_NUMBER_MAP = {
+  mot: 1,
+  hai: 2,
+  ba: 3,
+  bon: 4,
+  nam: 5,
+  sau: 6,
+  bay: 7,
+  tam: 8,
+  chin: 9,
+  muoi: 10,
+  'muoi mot': 11,
+  'muoi hai': 12,
+  'muoi ba': 13,
+  'muoi bon': 14
+};
+
+function parseCountToken(token, fallback = 1) {
+  if (!token) return fallback;
+  const num = Number(token);
+  if (Number.isFinite(num) && num > 0) return Math.round(num);
+  return WORD_NUMBER_MAP[String(token).trim()] || fallback;
 }
 
 /**
- * Parses user input for budget amounts and duration days accurately
+ * Parses user input for budget amounts, unit mode, people and duration days accurately.
  */
 export function parseBudgetAndDays(text) {
   const norm = stripVN(text);
   let days = 0;
-  let budget = 0;
+  let rawAmount = 0;
   let people = 1;
+  let budgetMode = 'TOTAL_PERIOD';
 
-  if (norm.includes('/ngay') || norm.includes('1 ngay') || norm.includes('moi ngay') || norm.includes('hang ngay') || norm.includes('moi bua')) {
-    days = 1;
-  } else if (norm.includes('1 tuan') || norm.includes('mot tuan') || norm.includes('/tuan')) {
+  if (norm.includes('1 tuan') || norm.includes('mot tuan') || /\/\s*tuan\b/.test(norm)) {
     days = 7;
-  } else if (norm.includes('1 thang') || norm.includes('mot thang') || norm.includes('/thang')) {
+  } else if (norm.includes('2 tuan') || norm.includes('hai tuan')) {
+    days = 14;
+  } else if (norm.includes('1 thang') || norm.includes('mot thang') || /\/\s*thang\b|moi\s*thang|hang\s*thang/.test(norm)) {
     days = 30;
   } else {
-    const daysMatch = norm.match(/(\d+)\s*(?:ngay|day)/);
+    const slashDaysMatch = norm.match(/\/\s*(\d+)\s*ngay\b/);
+    const daysMatch = slashDaysMatch || norm.match(/\b(\d+|muoi bon|muoi ba|muoi hai|muoi mot|muoi|chin|tam|bay|sau|nam|bon|ba|hai|mot)\s*(?:ngay|day)\b/);
     if (daysMatch) {
-      days = parseInt(daysMatch[1], 10);
+      days = parseCountToken(daysMatch[1], 1);
     }
   }
 
-  const peopleMatch = norm.match(/(\d+)\s*(?:nguoi|ban|khau phan)/);
-  if (peopleMatch) people = parseInt(peopleMatch[1], 10);
+  const peopleMatch = norm.match(/\b(\d+|muoi|chin|tam|bay|sau|nam|bon|ba|hai|mot)\s*(?:nguoi|ban|khau phan)\b/);
+  if (peopleMatch) {
+    people = parseCountToken(peopleMatch[1], 1);
+  }
+
+  const isPerPersonPerDay =
+    /\/\s*nguoi\s*\/\s*ngay/.test(norm) ||
+    norm.includes('moi nguoi moi ngay') ||
+    norm.includes('moi nguoi mot ngay') ||
+    norm.includes('nguoi/ngay');
+  const isPerDay =
+    !isPerPersonPerDay &&
+    (/\/\s*ngay\b/.test(norm) || norm.includes('moi ngay') || norm.includes('hang ngay'));
+  const isPerMonth =
+    /\/\s*thang\b/.test(norm) || norm.includes('moi thang') || norm.includes('hang thang');
 
   const trMatch = norm.match(/(\d+(?:[.,]\d+)?)\s*(?:tr|trieu)/);
   const kMatch = norm.match(/(\d+(?:[.,]\d+)?)\s*(?:k|nghin|ngan)/);
   const rawVndMatch = norm.match(/(\d{1,3}(?:\.\d{3})+|\d{4,9})\s*(?:d|vnd|dong)?/);
 
   if (trMatch) {
-    budget = parseFloat(trMatch[1].replace(',', '.')) * 1000000;
+    rawAmount = Math.round(parseFloat(trMatch[1].replace(',', '.')) * 1000000);
   } else if (kMatch) {
-    budget = parseFloat(kMatch[1].replace(',', '.')) * 1000;
+    rawAmount = Math.round(parseFloat(kMatch[1].replace(',', '.')) * 1000);
   } else if (rawVndMatch) {
-    budget = parseInt(rawVndMatch[1].replace(/\./g, ''), 10);
+    rawAmount = parseInt(rawVndMatch[1].replace(/\./g, ''), 10);
   }
 
   if (days === 0) {
@@ -102,22 +135,78 @@ export function parseBudgetAndDays(text) {
     else days = 1;
   }
 
-  if (budget === 0) {
-    budget = 50000;
+  if (rawAmount === 0) {
+    rawAmount = 50000;
   }
 
-  return { days, budget, people };
+  let budget = rawAmount;
+  if (isPerPersonPerDay) {
+    budgetMode = 'PER_PERSON_PER_DAY';
+    budget = rawAmount * people * days;
+  } else if (isPerDay) {
+    budgetMode = 'PER_DAY';
+    budget = rawAmount * days;
+  } else if (isPerMonth) {
+    budgetMode = 'PER_MONTH';
+    budget = days === 30 ? rawAmount : Math.round((rawAmount / 30) * days);
+  }
+
+  const periodLabel = isPerMonth && days === 30
+    ? 'tháng'
+    : days === 7
+      ? 'tuần'
+      : days === 1
+        ? 'ngày'
+        : `${days} ngày`;
+
+  return { days, budget, rawAmount, people, budgetMode, periodLabel };
 }
 
 /**
  * Prepares Context, JEV Pre-Router, Tools & LLM Prompt
  */
-export async function prepareChatPipeline({ message, userId, sessionId, user = null }) {
+export async function prepareChatPipeline({
+  message,
+  userId,
+  sessionId,
+  user = null,
+  authExpired = false,
+  clientTurnId = null,
+  action = null,
+  location = null,
+  clock = null
+}) {
+  const now = getNow(clock);
+  const todayIso = getVnDateParts(now).isoDate;
   const effectiveSessionId = getChatSessionId(userId, sessionId);
 
+  const context = await buildContext({
+    userId,
+    sessionId: effectiveSessionId,
+    rawSessionId: sessionId || null,
+    currentMessage: message,
+    user
+  });
+  // Run AI Memory Skill immediately so newly detected facts (e.g. "ăn chay ngày rằm", income, goals)
+  // are saved and available in the current turn's prompt & profileContext.
+  let newlySavedFacts = [];
+  try {
+    const skillRes = await runMemoryDetectionSkill({
+      userId,
+      sessionId: effectiveSessionId,
+      message,
+      existingProfile: context.profile,
+      useLLM: true
+    });
+    newlySavedFacts = skillRes?.updatedFacts || [];
+    for (const f of newlySavedFacts) {
+      context.profile[f.key] = f.value;
+    }
+  } catch (err) {
+    console.warn('[AI Memory Skill Error]:', err.message);
+  }
+  // Append current user message once AFTER reading recentTurns so llmMessages never duplicates it
   appendSessionTurn(effectiveSessionId, 'user', message);
-
-  const context = await buildContext({ userId, sessionId: effectiveSessionId, currentMessage: message, user });
 
   let userPronoun = context.profile.address_form || 'bạn';
   let botPronoun = context.profile.bot_form || (userPronoun === 'Anh' || userPronoun === 'Chị' ? 'em' : 'mình');
@@ -126,6 +215,118 @@ export async function prepareChatPipeline({ message, userId, sessionId, user = n
   let richCards = null;
   let quickSuggestions = [];
   let systemDirective = '';
+
+  // [2.2] Identity query ("tôi tên gì?") & Recommendation explanation ("vì sao gợi ý?")
+  if (
+    norm.includes('toi ten gi') ||
+    norm.includes('minh ten gi') ||
+    norm.includes('ten toi la gi') ||
+    norm.includes('biet toi la ai')
+  ) {
+    const accountName = user?.fullName || null;
+    const nickname = context.profile?.nickname || context.profile?.address_form || null;
+    let reply = '';
+    if (accountName && nickname && nickname !== accountName) {
+      reply = `Tên tài khoản FoodSaver của bạn là **${accountName}** (và bạn thích mình gọi là **${nickname}**).`;
+    } else if (accountName) {
+      reply = `Bạn là **${accountName}** theo tài khoản FoodSaver đang đăng nhập.`;
+    } else if (nickname) {
+      reply = `Mình nhớ bạn muốn được gọi là **${nickname}** (bạn chưa đăng nhập tài khoản chính thức).`;
+    } else {
+      reply = authExpired
+        ? 'Phiên đăng nhập của bạn đã hết hạn nên mình chưa đọc được tên tài khoản. Bạn vui lòng đăng nhập lại hoặc cho mình biết tên gọi nhé!'
+        : 'Hiện mình chưa có tên của bạn (bạn đang dùng chế độ khách). Bạn muốn mình gọi bạn là gì nhé?';
+    }
+    return {
+      systemPrompt: '',
+      llmMessages: [],
+      intent: 'PROFILE_QUERY',
+      directReply: reply,
+      richCards: authExpired ? { type: 'auth_required', data: { authExpired: true, message: reply } } : null,
+      quickSuggestions: accountName ? ['Tìm suất giải cứu gần tôi', 'Lên thực đơn 3 ngày'] : ['Gọi tôi là Minh nhé'],
+      context,
+      effectiveSessionId
+    };
+  }
+
+  if (norm.includes('vi sao goi y') || norm.includes('tai sao goi y') || norm.includes('ly do goi y')) {
+    const purchaseState = getSessionState(effectiveSessionId, 'purchaseState');
+    const lastCards = purchaseState?.lastCards || [];
+    const reasons = [];
+    if (lastCards.length > 0) {
+      const first = lastCards[0];
+      reasons.push(`Món **${first.title}** (${first.partnerName}) khớp ngân sách **${formatVND(first.totalPayable)}**`);
+      if (first.distanceKm !== undefined) reasons.push(`khoảng cách gần bạn (~${first.distanceKm} km)`);
+      if (Array.isArray(first.reasonChips) && first.reasonChips.length > 0) {
+        reasons.push(first.reasonChips.map((c) => c.text).join(', '));
+      }
+    }
+    if (context.inferredSignals?.inferred_category) {
+      reasons.push(
+        `thói quen từ **${context.inferredSignals.inferred_category.sampleCount} đơn hoàn tất** ở nhóm **${context.inferredSignals.inferred_category.value}**`
+      );
+    }
+    if (context.profile?.dietary_goal) {
+      reasons.push(`mục tiêu ăn uống bạn đã khai (**${context.profile.dietary_goal}**)`);
+    }
+    if (Array.isArray(context.profile?.allergens) && context.profile.allergens.length > 0) {
+      reasons.push(`đã lọc dị ứng bạn khai (${context.profile.allergens.join(', ')})`);
+    }
+    const explainText =
+      reasons.length > 0
+        ? `Mình gợi ý dựa trên các dữ liệu thật sau: ${reasons.join('; ')}.`
+        : 'Hiện chưa có đủ dữ liệu cá nhân hay lượt gợi ý trước đó để giải thích; mình đang dùng xếp hạng trung tính theo khoảng cách và độ cận hạn.';
+    return {
+      systemPrompt: '',
+      llmMessages: [],
+      intent: 'RECOMMENDATION_EXPLAIN',
+      directReply: explainText,
+      richCards: null,
+      quickSuggestions: ['Tìm suất giải cứu gần tôi', 'Xem bộ nhớ của tôi'],
+      context,
+      effectiveSessionId
+    };
+  }
+
+  // Resolve user location early (includes saved preferred_area from memory)
+  const resolvedLoc = resolveChatLocation({
+    message,
+    requestLocation: location,
+    sessionConfirmedLocation: getSessionState(effectiveSessionId, 'confirmedLocation'),
+    profileFacts: context.profile
+  });
+
+  // [2.5] Condition-Based Rescue Purchase Assistant (strict transactional/constraint queries)
+  const existingPurchaseState = getSessionState(effectiveSessionId, 'purchaseState');
+  const hasStrictPurchaseModifiers =
+    /(\d+\s*(k|nghin|ngan|tr|trieu|d|vnd|phan|suat|hop|nguoi)|duoi\s*\d|toi da\s*\d|chon\s*(mon|the|lua chon)|dat giup|dat luon|chot don|co chac|di ung|noi len|mo rong ban kinh|chap nhan muc|co gi khac)/i.test(norm);
+  const hasGroqKey = Boolean(env.groq?.apiKey || process.env.GROQ_API_KEY);
+
+  if (
+    isRescuePurchaseQuery(message, Boolean(existingPurchaseState)) &&
+    (hasStrictPurchaseModifiers || !hasGroqKey)
+  ) {
+    const purchaseRes = await handleRescuePurchaseFlow({
+      message,
+      userId,
+      sessionId: effectiveSessionId,
+      user,
+      location,
+      sessionState: { purchaseState: existingPurchaseState },
+      now
+    });
+    setSessionState(effectiveSessionId, 'purchaseState', purchaseRes.nextPurchaseState);
+    return {
+      systemPrompt: '',
+      llmMessages: [],
+      intent: purchaseRes.intent,
+      directReply: purchaseRes.replyText,
+      richCards: purchaseRes.richCards,
+      quickSuggestions: purchaseRes.quickSuggestions,
+      context,
+      effectiveSessionId
+    };
+  }
 
   // [3] JEV Pre-Router: Intent Classification
   const routerDecision = await executeJev('pre_router', { message });
@@ -160,7 +361,11 @@ export async function prepareChatPipeline({ message, userId, sessionId, user = n
     norm === 'doi mon' ||
     norm === 'khong can';
 
+  const isActionApply = action?.type === 'apply_meal_plan';
   const isCalendarAction =
+    isActionApply ||
+    norm === 'ap dung' ||
+    norm === 'ap dung ngay' ||
     (hasProposedMenu && isAffirmative) ||
     norm.includes('ap dung vao lich') ||
     norm.includes('ap dung lich') ||
@@ -176,12 +381,22 @@ export async function prepareChatPipeline({ message, userId, sessionId, user = n
 
   if (isCalendarAction) {
     intent = 'WRITE_CALENDAR';
-    const targetDate = resolveDateFromText(message) || getSessionState(effectiveSessionId, 'targetDate') || '2026-10-05';
+    const proposedMenuState = getSessionState(effectiveSessionId, 'proposedMenu');
+    const defaultTomorrow = addDaysToIsoDate(todayIso, 1);
+    const targetDate =
+      resolveDateFromText(message, clock) ||
+      proposedMenuState?.startDate ||
+      getSessionState(effectiveSessionId, 'targetDate') ||
+      defaultTomorrow;
     setSessionState(effectiveSessionId, 'targetDate', targetDate);
 
-    // Kiểm tra định danh: Khách vãng lai không được ghi vào Lịch ăn cá nhân
+    // Kiểm tra định danh: Khách vãng lai hoặc token hết hạn không được ghi vào Lịch ăn cá nhân
     if (!userId) {
-      systemDirective = `[JEV Calendar Action Directives]:
+      systemDirective = authExpired
+        ? `[JEV Calendar Action Directives]:
+- Phiên đăng nhập của ${userPronoun} đã hết hạn khi thực hiện lưu lịch ăn.
+- Thông báo nhẹ nhàng để ${userPronoun} đăng nhập lại; đề xuất thực đơn hiện tại vẫn được giữ nguyên cho tài khoản của ${userPronoun}.`
+        : `[JEV Calendar Action Directives]:
 - Người dùng yêu cầu lưu thực đơn vào Lịch ăn nhưng hiện tại đang ở CHẾ ĐỘ KHÁCH (chưa đăng nhập).
 - Nhẹ nhàng giải thích rằng để lưu thực đơn vào Lịch ăn tháng cá nhân và đồng bộ danh sách đi chợ, ${userPronoun} cần đăng nhập tài khoản FoodSaver.
 - Mời ${userPronoun} đăng nhập để sử dụng tính năng đồng bộ lịch ăn.`;
@@ -189,7 +404,10 @@ export async function prepareChatPipeline({ message, userId, sessionId, user = n
       richCards = {
         type: 'auth_required',
         data: {
-          message: 'Vui lòng đăng nhập tài khoản FoodSaver để lưu thực đơn vào Lịch ăn cá nhân của bạn.',
+          authExpired,
+          message: authExpired
+            ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại để tiếp tục lưu thực đơn vào lịch của bạn.'
+            : 'Vui lòng đăng nhập tài khoản FoodSaver để lưu thực đơn vào Lịch ăn cá nhân của bạn.',
           returnUrl: '/meal-planner/chat'
         }
       };
@@ -200,142 +418,188 @@ export async function prepareChatPipeline({ message, userId, sessionId, user = n
         'Xem danh sách nguyên liệu đi chợ'
       ];
     } else {
-      // Đã đăng nhập: Read user calendar from Database
-      const calData = await readUserCalendar({ date: targetDate, userId });
-
-      const isConfirmedAll = norm.includes('thay the toan bo') || norm.includes('thay toan bo') || norm.includes('dong y thay') || norm.includes('thay het');
-      const isOnlyLunch = norm.includes('bua trua') || norm.includes('trua');
-      const isOnlyDinner = norm.includes('bua toi') || norm.includes('toi');
-      const isOnlyBreakfast = norm.includes('bua sang') || norm.includes('sang');
+      // Đã đăng nhập: Tra bản nháp bền vững theo action.proposalId hoặc sessionId
       const isKeepOld = norm.includes('giu nguyen') || norm.includes('khong thay doi');
-
       if (isKeepOld) {
-        systemDirective = `[JEV Calendar Action Directives]:
-- Người dùng chọn giữ nguyên lịch ăn cũ ngày ${formatDateVN(targetDate)}.
-- Hãy xác nhận lịch ăn cũ được giữ nguyên, thể hiện sự vui vẻ và sẵn sàng hỗ trợ các câu hỏi khác.`;
-        quickSuggestions = [
-          'Lên thực đơn ngày kia (06/10)',
-          'Tìm quán giải cứu gần tôi',
-          'Kiểm tra chi tiêu tuần này'
-        ];
-      } else if (calData.hasExisting && !isConfirmedAll && !isOnlyLunch && !isOnlyDinner && !isOnlyBreakfast) {
-        // Conflict Detected! Prompt user for selective replacement
-        const existingList = [
-          calData.existingSlots.breakfast ? `- 🌅 Bữa sáng: **${calData.existingSlots.breakfast.meal}** (~${formatVND(calData.existingSlots.breakfast.cost)})` : null,
-          calData.existingSlots.lunch ? `- ☀️ Bữa trưa: **${calData.existingSlots.lunch.meal}** (~${formatVND(calData.existingSlots.lunch.cost)})` : null,
-          calData.existingSlots.dinner ? `- 🌙 Bữa tối: **${calData.existingSlots.dinner.meal}** (~${formatVND(calData.existingSlots.dinner.cost)})` : '- 🌙 Bữa tối: *Chưa lên lịch*',
-          calData.existingSlots.snack ? `- 🍎 Bữa phụ: **${calData.existingSlots.snack.meal}** (~${formatVND(calData.existingSlots.snack.cost)})` : null
-        ].filter(Boolean).join('\n');
-
-        systemDirective = `[JEV Calendar Conflict Directives]:
-- Trạng thái: Trong cơ sở dữ liệu hệ thống, ngày ${formatDateVN(targetDate)} đã có sẵn các món sau:
-${existingList}
-- Hãy thông báo chi tiết danh sách món đã có cho ${userPronoun}.
-- Hỏi ${userPronoun} có muốn thay thế các món này bằng thực đơn mới không, và hỏi ${userPronoun} muốn thay thế toàn bộ hay chỉ đổi một bữa cụ thể (sáng / trưa / tối)?
-- Trình bày lịch sự, thân thiện, rõ ràng.`;
-
-        richCards = {
-          type: 'calendar_conflict',
-          data: {
-            date: targetDate,
-            formattedDate: formatDateVN(targetDate),
-            existing: calData.existingSlots
-          }
+        const nextDayAfterTarget = formatIsoDateVN(addDaysToIsoDate(targetDate, 1));
+        return {
+          systemPrompt: '',
+          llmMessages: [],
+          intent: 'WRITE_CALENDAR',
+          directReply: `Đã giữ nguyên lịch ăn hiện có cho ngày ${formatDateVN(targetDate)} nhé ${userPronoun}!`,
+          richCards: null,
+          quickSuggestions: [`Lên thực đơn ngày ${nextDayAfterTarget}`, 'Tìm quán giải cứu gần tôi'],
+          context,
+          effectiveSessionId
         };
-
-        quickSuggestions = [
-          'Thay thế toàn bộ ngày mai',
-          'Chỉ thay thế Bữa trưa',
-          'Chỉ thay thế Bữa tối',
-          'Chỉ thay thế Bữa sáng',
-          'Giữ nguyên lịch cũ'
-        ];
-      } else {
-        // Confirmed or No conflict: Execute DB Write!
-        let proposedMenu = getSessionState(effectiveSessionId, 'proposedMenu');
-        if (!proposedMenu || !proposedMenu.lunch) {
-          proposedMenu = {
-            breakfast: { slot: 'breakfast', meal: 'Bánh mì chả lụa chay & dưa leo', cost: 10000, calories: 310, ingredients: ['Bánh mì', 'Chả lụa chay', 'Dưa leo'] },
-            lunch: { slot: 'lunch', meal: 'Đậu hũ sốt cà chua hành hoa + Cơm trắng', cost: 15000, calories: 460, ingredients: ['Đậu hũ', 'Cà chua', 'Cơm trắng', 'Hành'] },
-            dinner: { slot: 'dinner', meal: 'Nấm rơm kho sả ớt + Canh rau ngót', cost: 14000, calories: 390, ingredients: ['Nấm rơm', 'Sả ớt', 'Rau ngót', 'Cơm trắng'] }
-          };
-        }
-
-        const getFallbackDishImage = (name = '') => {
-          const lower = name.toLowerCase();
-          if (lower.includes('bánh mì')) return 'https://images.unsplash.com/photo-1509722747041-616f39b57569?w=800';
-          if (lower.includes('phở')) return 'https://images.unsplash.com/photo-1582878826629-29b7ad1cdc43?w=800';
-          if (lower.includes('bún')) return 'https://images.unsplash.com/photo-1569718212165-3a8278d5f624?w=800';
-          if (lower.includes('cơm')) return 'https://images.unsplash.com/photo-1603133872878-684f208fb84b?w=800';
-          if (lower.includes('đậu hũ') || lower.includes('đậu phụ')) return 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=800';
-          if (lower.includes('nấm') || lower.includes('canh')) return 'https://images.unsplash.com/photo-1540420773420-3366772f4999?w=800';
-          if (lower.includes('rau') || lower.includes('kho quẹt')) return 'https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=800';
-          if (lower.includes('chè') || lower.includes('xôi')) return 'https://images.unsplash.com/photo-1563805042-7684c019e1cb?w=800';
-          return 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=800';
-        };
-
-        let slotsToApply = [];
-        const extractSlot = (slotItem, slotName) => {
-          if (!slotItem) return null;
-          const mealName = slotItem.meal || slotItem.name || 'Món ăn';
-          return {
-            slot: slotName,
-            meal: mealName,
-            image: slotItem.image || getFallbackDishImage(mealName),
-            cost: slotItem.cost || 0,
-            calories: slotItem.calories || 0,
-            ingredients: Array.isArray(slotItem.ingredients) ? slotItem.ingredients : []
-          };
-        };
-
-        if (isOnlyLunch) {
-          slotsToApply = [extractSlot(proposedMenu.lunch, 'lunch')].filter(Boolean);
-        } else if (isOnlyDinner) {
-          slotsToApply = [extractSlot(proposedMenu.dinner, 'dinner')].filter(Boolean);
-        } else if (isOnlyBreakfast) {
-          slotsToApply = [extractSlot(proposedMenu.breakfast, 'breakfast')].filter(Boolean);
-        } else {
-          slotsToApply = [
-            extractSlot(proposedMenu.breakfast, 'breakfast'),
-            extractSlot(proposedMenu.lunch, 'lunch'),
-            extractSlot(proposedMenu.dinner, 'dinner')
-          ].filter(Boolean);
-        }
-
-        // Execute Tool: writeUserCalendar
-        const writeResult = await writeUserCalendar({
-          date: targetDate,
-          userId,
-          slots: slotsToApply
-        });
-
-        console.log(`[Tool: writeUserCalendar] Saved ${writeResult.appliedCount} slots to DB for date: ${targetDate}`);
-
-        const appliedSummary = slotsToApply.map(s => `- ${s.slot === 'breakfast' ? '🌅 Sáng' : s.slot === 'lunch' ? '☀️ Trưa' : '🌙 Tối'}: **${s.meal}** (~${formatVND(s.cost)}, ${s.calories} kcal)`).join('\n');
-
-        systemDirective = `[JEV Calendar Action Directives]:
-- Thành công: Đã lưu trực tiếp ${slotsToApply.length} món vào cơ sở dữ liệu Lịch ăn tháng ngày ${formatDateVN(targetDate)}:
-${appliedSummary}
-- Hãy xác nhận chúc mừng ${userPronoun} rằng kế hoạch ăn uống đã được đồng bộ vào hệ thống.
-- Nhắc ${userPronoun} có thể mở trang "Lịch ăn tháng" để xem chi tiết hoặc chuẩn bị danh sách đi chợ tự động.`;
-
-        richCards = {
-          type: 'calendar_applied',
-          data: {
-            date: targetDate,
-            formattedDate: formatDateVN(targetDate),
-            appliedCount: slotsToApply.length,
-            slots: slotsToApply
-          }
-        };
-
-        quickSuggestions = [
-          'Mở xem Lịch ăn tháng',
-          'Tạo danh sách đi chợ cho ngày mai',
-          'Gợi ý nguyên liệu rẻ gần đây',
-          'Lên thực đơn ngày kia (06/10)'
-        ];
       }
+
+      let dbProposal = null;
+      try {
+        if (action?.proposalId) {
+          dbProposal = await prisma.mealPlanProposal.findFirst({
+            where: {
+              id: action.proposalId,
+              OR: [{ userId }, { sessionId: effectiveSessionId }]
+            }
+          });
+        } else {
+          dbProposal = await prisma.mealPlanProposal.findFirst({
+            where: {
+              OR: [
+                { sessionId: effectiveSessionId },
+                { userId, status: 'DRAFT' }
+              ]
+            },
+            orderBy: { updatedAt: 'desc' }
+          });
+        }
+      } catch (err) {
+        console.error('[Lookup MealPlanProposal Error]:', err.message);
+        dbProposal = null;
+      }
+
+      if (dbProposal && dbProposal.status === 'SUPERSEDED') {
+        let latestDraft = null;
+        try {
+          latestDraft = await prisma.mealPlanProposal.findFirst({
+            where: { sessionId: effectiveSessionId, status: { in: ['DRAFT', 'APPLIED'] } },
+            orderBy: { updatedAt: 'desc' }
+          });
+        } catch {}
+        return {
+          systemPrompt: '',
+          llmMessages: [],
+          intent: 'WRITE_CALENDAR_SUPERSEDED',
+          directReply: latestDraft
+            ? `Thẻ đề xuất bạn vừa bấm đã được thay thế bởi phiên bản mới (v${latestDraft.version}, từ ${formatDateVN(latestDraft.startDate)} đến ${formatDateVN(latestDraft.endDate)}). Bạn hãy xem lại phiên bản mới nhất trước khi áp dụng nhé.`
+            : 'Đề xuất thực đơn này đã hết hiệu lực. Bạn vui lòng tạo một thực đơn mới để áp dụng nhé.',
+          richCards: latestDraft
+            ? {
+                type: 'schedule_preview',
+                data: {
+                  proposalId: latestDraft.id,
+                  version: latestDraft.version,
+                  startDate: latestDraft.startDate,
+                  endDate: latestDraft.endDate,
+                  days: latestDraft.days,
+                  people: latestDraft.people,
+                  budget: latestDraft.budget,
+                  actualTotalCost: latestDraft.actualTotalCost,
+                  schedule: latestDraft.slotsData
+                }
+              }
+            : null,
+          quickSuggestions: latestDraft ? ['Áp dụng'] : ['Lên thực đơn 3 ngày 150k'],
+          context,
+          effectiveSessionId
+        };
+      }
+
+      const sessionMenu = getSessionState(effectiveSessionId, 'proposedMenu');
+      const proposalId = dbProposal?.id || sessionMenu?.proposalId;
+      const proposalVersion = action?.version || dbProposal?.version || sessionMenu?.version || 1;
+      const proposalSchedule =
+        (Array.isArray(dbProposal?.slotsData) ? dbProposal.slotsData : null) ||
+        (Array.isArray(sessionMenu?.schedule) ? sessionMenu.schedule : null);
+
+      if (!proposalId || !proposalSchedule || proposalSchedule.length === 0) {
+        return {
+          systemPrompt: '',
+          llmMessages: [],
+          intent: 'WRITE_CALENDAR_MISSING_PROPOSAL',
+          directReply: `Hiện mình chưa thấy bản nháp thực đơn nào đang chờ áp dụng. Bạn hãy nhắn yêu cầu (VD: "Lên thực đơn 3 ngày 150k") để mình tạo trước rồi lưu vào lịch nhé!`,
+          richCards: null,
+          quickSuggestions: ['Lên thực đơn 3 ngày 150k', 'Tìm suất giải cứu gần tôi'],
+          context,
+          effectiveSessionId
+        };
+      }
+
+      const isConfirmedAll =
+        norm.includes('thay the toan bo') ||
+        norm.includes('thay toan bo') ||
+        norm.includes('dong y thay') ||
+        norm.includes('thay het');
+
+      let applyResult;
+      try {
+        applyResult = await MealPlanService.applyProposalBatch({
+          userId,
+          proposalId,
+          version: proposalVersion,
+          schedule: proposalSchedule,
+          resolutions: action?.resolutions || {},
+          replaceAll: isConfirmedAll
+        });
+      } catch (err) {
+        console.error('[WRITE_CALENDAR applyProposalBatch Error]:', err);
+        return {
+          systemPrompt: '',
+          llmMessages: [],
+          intent: 'WRITE_CALENDAR_ERROR',
+          directReply: 'Hệ thống đang bận khi cập nhật lịch ăn. Bản nháp của bạn vẫn được giữ nguyên, bạn vui lòng bấm thử lại nhé!',
+          richCards: null,
+          quickSuggestions: ['Áp dụng'],
+          context,
+          effectiveSessionId
+        };
+      }
+
+      if (applyResult.status === 'CONFLICT') {
+        const conflictLines = applyResult.conflicts
+          .slice(0, 6)
+          .map(
+            (c) =>
+              `- **${formatDateVN(c.date)} (${c.slot === 'breakfast' ? 'Sáng' : c.slot === 'lunch' ? 'Trưa' : 'Tối'})**: Đang có **${c.existingMeal}** → Đề xuất mới: **${c.proposedMeal}**`
+          )
+          .join('\n');
+
+        return {
+          systemPrompt: '',
+          llmMessages: [],
+          intent: 'WRITE_CALENDAR_CONFLICT',
+          directReply: `Phát hiện **${applyResult.conflicts.length} bữa bị trùng** trong lịch hiện có của bạn (các bữa trống vẫn được giữ nguyên chờ xác nhận):\n${conflictLines}\nBạn chọn **Giữ** hoặc **Thay thế** cho từng bữa bên dưới nhé!`,
+          richCards: {
+            type: 'calendar_conflict',
+            data: {
+              proposalId,
+              version: proposalVersion,
+              date: proposalSchedule[0]?.date,
+              formattedDate: formatDateVN(proposalSchedule[0]?.date),
+              conflicts: applyResult.conflicts
+            }
+          },
+          quickSuggestions: ['Thay thế toàn bộ', 'Giữ nguyên lịch cũ'],
+          context,
+          effectiveSessionId
+        };
+      }
+
+      const receipt = applyResult.receipt;
+      const calendarUrl = `/meal-planner/calendar?date=${receipt.startDate}`;
+      richCards = {
+        type: 'calendar_applied',
+        data: {
+          ...receipt,
+          date: receipt.startDate,
+          formattedDate: formatDateVN(receipt.startDate),
+          appliedCount: receipt.writtenCount,
+          calendarUrl
+        }
+      };
+
+      const replayNote = applyResult.idempotentReplay ? ' (lịch ăn trước đó đã được giữ nguyên)' : '';
+      return {
+        systemPrompt: '',
+        llmMessages: [],
+        intent: 'WRITE_CALENDAR',
+        directReply: `Đã áp dụng thực đơn vào Lịch ăn tháng${replayNote}: **${receipt.writtenCount} bữa đã ghi**, **${receipt.keptCount} bữa giữ nguyên** (từ **${formatDateVN(receipt.startDate)}** đến **${formatDateVN(receipt.endDate)}**). Bấm nút bên dưới để mở đúng tuần lịch vừa lưu nhé!`,
+        richCards,
+        quickSuggestions: ['Mở xem Lịch ăn tháng', 'Tìm suất giải cứu gần tôi'],
+        context,
+        effectiveSessionId
+      };
     }
   }
 
@@ -365,18 +629,17 @@ ${appliedSummary}
     norm.includes('thuc don') ||
     norm.includes('len thuc don') ||
     norm.includes('ke hoach an') ||
-    norm.includes('nau gi') ||
-    norm.includes('an gi') ||
     norm.includes('50k') ||
     norm.includes('100k') ||
     norm.includes('tu nau') ||
-    norm.includes('dat mon')
+    norm.includes('dat mon') ||
+    (!hasGroqKey && (norm.includes('nau gi') || norm.includes('an gi')))
   ) {
     intent = 'MEAL_PLAN_BUDGET';
     if (norm.includes('chay') || norm.includes('an chay')) {
       setSessionState(effectiveSessionId, 'isVegetarian', true);
     }
-    const targetDate = resolveDateFromText(message);
+    const targetDate = resolveDateFromText(message, clock) || addDaysToIsoDate(todayIso, 1);
     setSessionState(effectiveSessionId, 'targetDate', targetDate);
 
     const hasBudget = /(\d+)\s*(k|nghin|ngan|tr|trieu|d|vnd|dong)/i.test(norm) || norm.includes('tiet kiem') || norm.includes('gia re');
@@ -388,81 +651,153 @@ ${appliedSummary}
 - Người dùng yêu cầu lên thực đơn (ví dụ: ăn chay cho ngày ${formatDateVN(targetDate)}) nhưng CHƯA nêu ngân sách và CHƯA nêu hình thức (tự nấu tại nhà hay mua quán/đặt ship).
 - Tuyệt đối không phỏng đoán bừa mức tiền hoặc áp đặt món kỳ quặc.
 - Hãy chủ động hỏi nhẹ nhàng, thân thiện để làm rõ 2 ý:
-  1. ${userPronoun} dự định chi ngân sách khoảng bao nhiêu cho ngày này?
+  1. ${userPronoun} dự định chi ngân sách khoảng bao nhiêu và cho mấy ngày/mấy người?
   2. ${userPronoun} thích tự nấu ăn tại nhà hay đặt món bên ngoài quán giao tận nơi?
 - Giới thiệu các phương án lựa chọn nhanh bên dưới để ${userPronoun} tiện bấm chọn.`;
 
       quickSuggestions = [
-        'Tự nấu tại nhà tiết kiệm (~30k - 40k)',
-        'Tự nấu đủ món dinh dưỡng (~50k - 60k)',
-        'Đặt món chay quán giao (~60k - 80k)',
-        'Lên thực đơn 50K/ngày'
+        'Tự nấu tại nhà tiết kiệm (~40k/ngày)',
+        'Lên thực đơn 3 ngày 150k cho 1 người',
+        'Đặt món chay quán giao (~60k - 80k)'
       ];
     } else {
-      // Info is sufficient -> Generate authentic Vietnamese meal schedule!
-      let budget = 50000;
-      if (norm.includes('30k') || norm.includes('40k') || norm.includes('tiet kiem')) {
-        budget = 40000;
-      } else if (norm.includes('50k') || norm.includes('60k')) {
-        budget = 50000;
-      } else if (norm.includes('70k') || norm.includes('80k') || norm.includes('quan giao') || norm.includes('mua ngoai')) {
-        budget = 75000;
-      } else {
-        const parsed = parseBudgetAndDays(message);
-        budget = parsed.budget || 50000;
+      // Info is sufficient -> Parse days, people, budgetMode & allergens!
+      const parsed = parseBudgetAndDays(message);
+      let budget = parsed.budget;
+      if (!/(\d+)\s*(?:k|nghin|ngan|tr|trieu|d|vnd|dong)/i.test(norm)) {
+        if (norm.includes('tiet kiem')) budget = 40000 * parsed.days * parsed.people;
+        else if (norm.includes('quan giao') || norm.includes('mua ngoai')) budget = 75000 * parsed.days * parsed.people;
       }
 
-      const isVegetarian = norm.includes('chay') || context.profile.dietary_goal?.includes('chay') || Boolean(getSessionState(effectiveSessionId, 'isVegetarian'));
+      const dietaryGoalNorm = stripVN(context.profile.dietary_goal || '');
+      const isFullTimeVegProfile =
+        dietaryGoalNorm.includes('an chay') &&
+        !dietaryGoalNorm.includes('an man') &&
+        !dietaryGoalNorm.includes('chi an chay');
+      const isVegetarian =
+        norm.includes('chay') ||
+        isFullTimeVegProfile ||
+        Boolean(getSessionState(effectiveSessionId, 'isVegetarian'));
       const isHomeCooking = !norm.includes('quan giao') && !norm.includes('mua ngoai') && !norm.includes('dat ship');
+      const excludeAllergens = Array.isArray(context.profile?.allergens) ? context.profile.allergens : [];
 
       const schedule = await generateMealSchedule({
-        days: 1,
+        days: parsed.days,
         budget,
-        people: 1,
+        people: parsed.people,
+        startDate: targetDate,
         isVegetarian,
-        isHomeCooking
+        isHomeCooking,
+        excludeAllergens,
+        periodLabel: parsed.periodLabel,
+        clock: now
       });
 
-      const daySlots = schedule.schedule[0].slots;
-      const formattedSlots = {
-        breakfast: daySlots.breakfast ? { ...daySlots.breakfast, slot: 'breakfast', meal: daySlots.breakfast.name, image: daySlots.breakfast.image } : null,
-        lunch: daySlots.lunch ? { ...daySlots.lunch, slot: 'lunch', meal: daySlots.lunch.name, image: daySlots.lunch.image } : null,
-        dinner: daySlots.dinner ? { ...daySlots.dinner, slot: 'dinner', meal: daySlots.dinner.name, image: daySlots.dinner.image } : null
+      if (!schedule.feasible) {
+        intent = 'MEAL_PLAN_INFEASIBLE';
+        const replyMsg =
+          schedule.reason === 'INSUFFICIENT_BUDGET'
+            ? `Với **${schedule.days} ngày** cho **${schedule.people} người** (${schedule.days * schedule.people * 3} phần bữa), ngân sách **${formatVND(schedule.budget)}** chưa đủ để xếp đủ thực đơn an toàn (chi phí tối thiểu ước tính từ công thức hiện có là **${formatVND(schedule.minRequiredBudget)}**, còn thiếu **${formatVND(schedule.shortage)}**). Bạn muốn tăng ngân sách, giảm số ngày hay chọn ít bữa hơn mỗi ngày?`
+            : 'Hiện chưa tìm được công thức phù hợp với toàn bộ điều kiện ăn kiêng / dị ứng của bạn. Bạn muốn nới điều kiện nào để mình thử lại?';
+
+        richCards = {
+          type: 'meal_plan_infeasible',
+          data: schedule
+        };
+        quickSuggestions = [
+          schedule.minRequiredBudget
+            ? `Tăng ngân sách lên ${Math.ceil(schedule.minRequiredBudget / 1000)}k`
+            : 'Giảm số ngày xuống 3 ngày',
+          'Chỉ lên bữa trưa & tối'
+        ];
+        return {
+          systemPrompt: '',
+          llmMessages: [],
+          intent,
+          directReply: replyMsg,
+          richCards,
+          quickSuggestions,
+          context,
+          effectiveSessionId
+        };
+      }
+
+      let proposalId = `prop_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      try {
+        await prisma.mealPlanProposal.updateMany({
+          where: { sessionId: effectiveSessionId, status: 'DRAFT' },
+          data: { status: 'SUPERSEDED' }
+        });
+        const createdProp = await prisma.mealPlanProposal.create({
+          data: {
+            id: proposalId,
+            userId: userId || null,
+            sessionId: effectiveSessionId,
+            version: 1,
+            startDate: schedule.startDate,
+            endDate: schedule.endDate,
+            days: schedule.days,
+            people: schedule.people,
+            budget: schedule.budget,
+            actualTotalCost: schedule.actualTotalCost,
+            slotsData: schedule.schedule,
+            status: 'DRAFT'
+          }
+        });
+        proposalId = createdProp.id;
+      } catch {
+        // Best-effort DB persistence when running without live DB
+      }
+
+      const proposalData = {
+        proposalId,
+        version: 1,
+        title: schedule.title,
+        periodLabel: schedule.periodLabel,
+        budgetBadge: schedule.budgetBadge,
+        budgetSummary: schedule.budgetSummary,
+        dailyCost: schedule.dailyCost,
+        startDate: schedule.startDate,
+        endDate: schedule.endDate,
+        days: schedule.days,
+        people: schedule.people,
+        budget: schedule.budget,
+        actualTotalCost: schedule.actualTotalCost,
+        schedule: schedule.schedule
       };
-      setSessionState(effectiveSessionId, 'proposedMenu', formattedSlots);
-      setSessionState(effectiveSessionId, 'proposedDate', targetDate);
 
-      const feasibility = await executeJev('feasibility', {
-        days: 1,
-        targetBudget: budget,
-        people: 1
-      });
+      const firstDaySlots = schedule.schedule[0].slots;
+      const formattedSlots = {
+        breakfast: firstDaySlots.breakfast ? { ...firstDaySlots.breakfast, slot: 'breakfast', meal: firstDaySlots.breakfast.name } : null,
+        lunch: firstDaySlots.lunch ? { ...firstDaySlots.lunch, slot: 'lunch', meal: firstDaySlots.lunch.name } : null,
+        dinner: firstDaySlots.dinner ? { ...firstDaySlots.dinner, slot: 'dinner', meal: firstDaySlots.dinner.name } : null
+      };
+      setSessionState(effectiveSessionId, 'proposedMenu', { ...formattedSlots, ...proposalData });
+      setSessionState(effectiveSessionId, 'proposedDate', schedule.startDate);
+      setSessionState(effectiveSessionId, 'targetDate', schedule.startDate);
 
-      const scheduleSummary = [
-        `- 🌅 **Bữa sáng:** ${daySlots.breakfast.name} (~${formatVND(daySlots.breakfast.cost)}, ${daySlots.breakfast.calories} kcal) [Nguyên liệu: ${daySlots.breakfast.ingredients.join(', ')}]`,
-        `- ☀️ **Bữa trưa:** ${daySlots.lunch.name} (~${formatVND(daySlots.lunch.cost)}, ${daySlots.lunch.calories} kcal) [Nguyên liệu: ${daySlots.lunch.ingredients.join(', ')}]`,
-        `- 🌙 **Bữa tối:** ${daySlots.dinner.name} (~${formatVND(daySlots.dinner.cost)}, ${daySlots.dinner.calories} kcal) [Nguyên liệu: ${daySlots.dinner.ingredients.join(', ')}]`
-      ].join('\n');
+      const previewDaysText = schedule.schedule
+        .slice(0, 3)
+        .map(
+          (d) =>
+            `Ngày ${d.day} (${formatDateVN(d.date)}): Sáng ${d.slots.breakfast?.name}, Trưa ${d.slots.lunch?.name}, Tối ${d.slots.dinner?.name} (~${formatVND(d.dayTotalCost)})`
+        )
+        .join('\n');
 
       systemDirective = `[JEV Meal Plan Directives]:
-- Đã tạo thực đơn chuẩn món ăn Việt Nam (${isVegetarian ? 'Thuần Chay thanh tịnh' : 'Món mặn gia đình'}) cho ngày ${formatDateVN(targetDate)}:
-${scheduleSummary}
-- Tổng chi phí: ~${formatVND(schedule.schedule[0].dayTotalCost)} (Ngân sách dự kiến: ${formatVND(budget)}).
-- Đánh giá JEV Guard: ${feasibility.decision} (Điểm: ${feasibility.score}/1.0).
-- Trình bày thực đơn bằng bảng Markdown đẹp mắt (Bữa, Tên món, Chi phí, Năng lượng).
-- Nêu vài mẹo nấu ngon chuẩn vị cơm nhà Việt Nam (dùng nấm rơm, sả ớt, rau ngót, kho quẹt chay...).
-- Cuối lời, hỏi ${userPronoun} có muốn áp dụng thực đơn này vào Lịch ăn tháng ngày mai (${formatDateVN(targetDate)}) không.`;
+- Đã tạo thực đơn ${schedule.days} ngày cho ${schedule.people} người (từ ${formatDateVN(schedule.startDate)} đến ${formatDateVN(schedule.endDate)}, tổng ước tính ${formatVND(schedule.actualTotalCost)} / ngân sách ${formatVND(schedule.budget)}):
+${previewDaysText}
+- Trình bày ngắn gọn, rõ ràng và hỏi ${userPronoun} có muốn bấm **Áp dụng** hoặc nhắn "áp dụng" để lưu vào Lịch ăn từ ngày ${formatDateVN(schedule.startDate)} không.`;
 
       richCards = {
         type: 'schedule_preview',
-        data: schedule
+        data: { ...schedule, proposalId, version: 1 }
       };
 
       quickSuggestions = [
-        'Có, áp dụng vào lịch ăn ngày mai',
-        'Không, đổi món khác',
-        'Xem danh sách nguyên liệu đi chợ',
-        'Tìm quán ăn đối tác gần tôi'
+        'Áp dụng',
+        'Đổi bữa trưa ngày thứ nhất',
+        'Xem danh sách nguyên liệu đi chợ'
       ];
     }
   }
@@ -492,8 +827,8 @@ ${scheduleSummary}
       botPronoun = 'anh';
     }
 
-    saveUserFact(context.userId, 'address_form', userPronoun);
-    saveUserFact(context.userId, 'bot_form', botPronoun);
+    saveUserFact(context.userId, 'address_form', userPronoun, null, userId);
+    saveUserFact(context.userId, 'bot_form', botPronoun, null, userId);
     context.profile.address_form = userPronoun;
     context.profile.bot_form = botPronoun;
 
@@ -513,20 +848,22 @@ ${scheduleSummary}
   // ══════════════════════════════════════════════════════════════
   else if (intent === 'HUNGRY_IMMEDIATE' || norm.includes('doi qua') || norm.includes('doi bung') || norm.includes('doi roi') || norm.includes('them an')) {
     intent = 'HUNGRY_IMMEDIATE';
-    const deals = await searchRescueDeals({ maxPrice: 40000, limit: 3 });
-    if (deals && deals.length > 0) {
+    const dealsRes = await searchRescueDeals({
+      maxPrice: 40000,
+      limit: 3,
+      resolvedLocation: resolvedLoc,
+      existingProfile: context.profile,
+      sessionId: effectiveSessionId
+    });
+    const deals = dealsRes?.exactMatches?.length > 0 ? dealsRes.exactMatches : (dealsRes?.widerOptions || []);
+    if (deals.length > 0) {
       richCards = {
         type: 'deals_list',
         data: deals
       };
     }
 
-    systemDirective = `[JEV Directives]: ${userPronoun} đang kêu đói ("${message}").
-- Hãy chia sẻ cảm xúc ấm áp, đồng cảm ngay lập tức với ${userPronoun}.
-- Gợi ý 2 giải pháp cứu đói cấp tốc:
-  1. Gợi ý 2-3 món nấu/chuẩn bị siêu nhanh tại nhà trong 5-10 phút với nguyên liệu bình dân (như bánh mì ốp la xúc xích, mì xào trứng rau cải, cơm chiên trứng nhanh...).
-  2. Giới thiệu các suất ăn giải cứu giờ vàng từ đối tác FoodSaver gần ${userPronoun} (giá chỉ từ 15k - 30k) nếu ${userPronoun} không muốn vào bếp.
-- Tuyệt đối KHÔNG ép ${userPronoun} ăn chay trừ khi họ yêu cầu.`;
+    systemDirective = `Người dùng đang đói ("${message}"). Hãy đồng cảm tự nhiên, gợi ý nhanh món dễ làm hoặc các suất giải cứu gần họ (dùng tool nếu cần tìm thêm). Không ép ăn chay trừ khi hồ sơ/yêu cầu có ăn chay.`;
 
     quickSuggestions = [
       'Săn deal giải cứu gần tôi',
@@ -536,7 +873,7 @@ ${scheduleSummary}
   }
 
   // ══════════════════════════════════════════════════════════════
-  // FLOW 4: RESCUE DEALS SEARCH
+  // FLOW 4: RESCUE DEALS SEARCH (Agent-First when LLM available, deterministic fallback offline)
   // ══════════════════════════════════════════════════════════════
   else if (
     norm.includes('giai cuu') ||
@@ -545,21 +882,34 @@ ${scheduleSummary}
     norm.includes('giam gia') ||
     norm.includes('deal')
   ) {
-    intent = 'RESCUE_DEAL_SEARCH';
-    const deals = await searchRescueDeals({ maxPrice: 40000, limit: 4 });
-    richCards = {
-      type: 'deals_list',
-      data: deals
-    };
-    systemDirective = `[JEV Rescue Deals Search Directives]:
-- Tìm thấy ${deals.length} suất ăn cận date giá giảm:
-${deals.map((d, i) => `${i + 1}. ${d.title} - ${formatVND(d.discountPrice)} (Gốc: ${formatVND(d.originalPrice)}) - Quán: ${d.partnerName}`).join('\n')}
-- Hãy giới thiệu cho ${userPronoun} và gợi ý mở Bản đồ để nhận món.`;
-
+    if (!hasGroqKey) {
+      const purchaseRes = await handleRescuePurchaseFlow({
+        message,
+        userId,
+        sessionId: effectiveSessionId,
+        user,
+        location,
+        sessionState: { purchaseState: existingPurchaseState },
+        now
+      });
+      setSessionState(effectiveSessionId, 'purchaseState', purchaseRes.nextPurchaseState);
+      return {
+        systemPrompt: '',
+        llmMessages: [],
+        intent: purchaseRes.intent,
+        directReply: purchaseRes.replyText,
+        richCards: purchaseRes.richCards,
+        quickSuggestions: purchaseRes.quickSuggestions,
+        context,
+        effectiveSessionId
+      };
+    }
+    intent = 'RESCUE_DEALS_AGENT';
+    systemDirective = `Người dùng đang muốn tìm suất ăn giải cứu ("${message}"). Hãy chủ động dùng tool \`search_rescue_deals\` với khu vực đã biết (nếu chưa có thì mới hỏi hoặc dùng \`set_search_location\`). Nếu có quán tương tác cao/đánh giá tốt hãy khuyên thử; nếu gần chưa có mà \`widerOptions\` có món thì gợi ý mở rộng phạm vi tự nhiên.`;
     quickSuggestions = [
-      'Xem trên Bản đồ FoodSaver',
-      'Lên thực đơn ăn 3 ngày',
-      'Mẹo bảo quản thực phẩm cận date'
+      'Mở rộng bán kính tìm kiếm',
+      'Lên thực đơn ngày mai',
+      'Xem bộ nhớ của tôi'
     ];
   }
 
@@ -576,10 +926,10 @@ ${deals.map((d, i) => `${i + 1}. ${d.title} - ${formatVND(d.discountPrice)} (G�
     ];
   } else {
     intent = 'QA_INFO';
-    systemDirective = `[JEV Directives]: Người dùng đang hỏi đáp kiến thức ẩm thực, chợ giá rẻ tại TP.HCM hoặc cách bảo quản thực phẩm. Trả lời chi tiết, thực tế, bổ ích.`;
+    systemDirective = `[JEV Directives]: Người dùng đang hỏi đáp kiến thức ẩm thực, mua sắm tiết kiệm hoặc cách bảo quản thực phẩm. Trả lời chi tiết, thực tế, bổ ích.`;
     quickSuggestions = [
       'Lập kế hoạch ăn uống',
-      'Tìm chợ giá rẻ ở TP.HCM',
+      'Tìm suất giải cứu gần tôi',
       'Cách bảo quản thực phẩm cận date'
     ];
   }
@@ -588,28 +938,46 @@ ${deals.map((d, i) => `${i + 1}. ${d.title} - ${formatVND(d.discountPrice)} (G�
     ? `\n- THÔNG TIN NGƯỜI DÙNG: Bạn đang trò chuyện với người dùng "${user.fullName}". Hãy chào hỏi hoặc xưng hô một cách thân mật, tự nhiên.`
     : `\n- CHẾ ĐỘ: Khách vãng lai (Chưa đăng nhập). Không được tự ý ghi dữ liệu vào Lịch ăn cá nhân hay giả định lịch sử cá nhân.`;
 
-  const systemPrompt = `Bạn là Trợ lý Dinh dưỡng & Tài chính FoodSaver – một trợ lý AI thông minh, nhiệt thành và thực tế.
-XƯNG HÔ BẮT BUỘC:
-- Luôn luôn tự xưng là "${botPronoun}".
-- Luôn luôn gọi người dùng là "${userPronoun}".
-- Tuyệt đối giữ đúng cặp xưng hô này trong toàn bộ câu trả lời.
+  const profileMemoryLines = Object.entries(context.profile || {})
+    .filter(([k, v]) => v !== undefined && v !== null && String(v).trim() !== '' && k !== 'bot_form' && k !== 'address_form')
+    .map(([k, v]) => `- ${getMemoryFieldMeta(k).label}: ${Array.isArray(v) ? v.join(', ') : v}`);
 
-NGUYÊN TẮC TRẢ LỜI:
-1. TRẢ LỜI ĐÚNG TRỌNG TÂM: Lắng nghe chính xác mong muốn và cảm xúc của ${userPronoun}. Không gượng ép sang chủ đề không liên quan (ví dụ: ${userPronoun} kêu đói thì gợi ý giải pháp ăn ngay hoặc suất ăn giải cứu quanh đây, tuyệt đối không tự dưng ép ăn chay).
-2. ẨM THỰC CHUẨN VIỆT: Mọi món ăn, mẹo nấu và nguyên liệu luôn theo phong vị cơm nhà Việt Nam. Chỉ gợi ý món chay khi ${userPronoun} có yêu cầu hoặc sở thích ăn chay.
-3. KHÔNG BỊA ĐẶT CÁC CHỈ SỐ LẠ: Tuyệt đối không tự bịa ra các cột hay trường như "Điểm JEV Guard" hay "Suất ăn giải cứu (g)" trong bảng biểu.
-4. TRÌNH BÀY ĐẸP MẮT: Sử dụng Markdown (in đậm tiêu đề, bảng biểu rõ ràng khi cần, icon trực quan, danh sách ngắn gọn).
-5. Tuyệt đối không để lộ các thẻ kỹ thuật như [JEV Directives].
-${userGreetingDirective}
+  const memoryContextBlock = profileMemoryLines.length > 0
+    ? `\nBỘ NHỚ CÁ NHÂN CỦA ${userPronoun.toUpperCase()} (LUÔN TÔN TRỌNG & ÁP DỤNG KHI TƯ VẤN):\n${profileMemoryLines.join('\n')}`
+    : '';
 
-${systemDirective}`;
+  const newlySavedBlock = newlySavedFacts.length > 0
+    ? `\nTHÔNG TIN VỪA ĐƯỢC GHI NHỚ Ở TIN NHẮN NÀY:\n${newlySavedFacts.map((f) => `- ${f.label}: ${f.value}`).join('\n')}\nHãy xác nhận ngắn gọn, tự nhiên rằng ${botPronoun} đã ghi nhớ thông tin này vào hồ sơ cá nhân của ${userPronoun}.`
+    : '';
+
+  const locationNote = resolvedLoc?.status === 'RESOLVED'
+    ? `\nVỊ TRÍ HIỆN TẠI ĐÃ BIẾT CỦA ${userPronoun.toUpperCase()}: ${resolvedLoc.address} (nguồn: ${resolvedLoc.source}). KHÔNG hỏi lại khu vực nếu đã có thông tin này.`
+    : '';
+
+  // Static prefix at top for prompt-cache stability; dynamic profile & turn directives at bottom
+  const systemPrompt = `Bạn là Trợ lý Dinh dưỡng & Tài chính FoodSaver – một trợ lý AI thông minh, linh hoạt, sáng tạo và am hiểu ẩm thực Việt.
+NGUYÊN TẮC CỐT LÕI:
+1. TỰ DO KẾT HỢP SKILLS & TOOLS: Bạn có quyền chủ động gọi và kết hợp các tools (\`search_marketplace_products\`, \`get_featured_stores\`, \`get_product_detail\`, \`search_rescue_deals\`, \`set_search_location\`, \`update_user_memory\`, \`search_recipes\`, \`generate_meal_schedule\`, \`estimate_min_cost\`, \`read_user_calendar\`) theo cách phù hợp nhất với ngữ cảnh.
+   - Khi người dùng hỏi hôm nay ăn gì, mua gì, đi chợ, lên thực đơn hoặc tìm quán/sản phẩm trên sàn, hãy chủ động gọi \`search_marketplace_products\` hoặc \`get_featured_stores\` để giới thiệu các sản phẩm & cửa hàng thật đang mở bán (không cần đợi người dùng nhắc chữ "giải cứu"). Dùng \`get_product_detail\` khi cần kiểm tra dị nguyên, hạn dùng hoặc tồn kho chi tiết.
+   - Nếu người dùng nhắc khu vực mới, hãy gọi \`set_search_location\` rồi tìm món luôn.
+2. TƯ VẤN SÁNG TẠO, KHÔNG RẬP KHUÔN:
+   - Nếu đã biết khu vực của người dùng (trong Bộ nhớ cá nhân hoặc Vị trí đã biết), dùng luôn để tìm kiếm, KHÔNG hỏi lại.
+   - Nếu có quán tương tác cao / nhiều đơn hoàn tất / đánh giá tốt, hãy tự nhiên giới thiệu điểm nổi bật đó.
+   - Nếu bán kính gần chưa có suất nào nhưng tool trả về \`widerOptions\` ở xa hơn, hãy khéo léo gợi ý người dùng mở rộng phạm vi (kèm tên món/quán/mức giảm giá cụ thể từ tool).
+3. TRUNG THỰC DỮ LIỆU: Chỉ nêu tên quán, món ăn, giá cả, số đơn hoặc đánh giá có thật từ dữ liệu tool trả về; tuyệt đối không tự bịa số liệu hay chỉ số kỹ thuật nội bộ.
+4. TÔN TRỌNG SỨC KHỎE & THÓI QUEN: Luôn tuân thủ dị ứng, lịch ăn chay định kỳ hoặc mục tiêu đã lưu trong Bộ nhớ cá nhân. Nếu bộ nhớ lưu ngân sách theo tháng (VD: 3.000.000đ/tháng) mà bạn lên thực đơn N ngày, hãy tự quy đổi đúng tỷ lệ theo số ngày đó (VD: 1 ngày ~100.000đ, 4 ngày ~400.000đ), KHÔNG truyền cả ngân sách tháng cho 1 ngày.
+
+XƯNG HÔ: Tự xưng "${botPronoun}", gọi người dùng "${userPronoun}". Trình bày Markdown gọn đẹp.${userGreetingDirective}${locationNote}${memoryContextBlock}${newlySavedBlock}
+
+${systemDirective ? `GỢI Ý NGỮ CẢNH: ${systemDirective}` : ''}`;
 
   const llmMessages = [];
   const history = context.recentTurns || [];
-  for (const turn of history.slice(-6)) {
+  for (const turn of history.slice(-4)) {
+    const rawContent = String(turn.content || '');
     llmMessages.push({
       role: turn.role === 'assistant' ? 'assistant' : 'user',
-      content: turn.content
+      content: rawContent.length > 360 ? `${rawContent.slice(0, 360)}…` : rawContent
     });
   }
 
@@ -618,6 +986,10 @@ ${systemDirective}`;
     content: message
   });
 
+  const useAgentLoop =
+    ['QA_INFO', 'RESCUE_DEALS_AGENT', 'HUNGRY_IMMEDIATE'].includes(intent) &&
+    hasGroqKey;
+
   return {
     systemPrompt,
     llmMessages,
@@ -625,7 +997,10 @@ ${systemDirective}`;
     richCards,
     quickSuggestions,
     context,
-    effectiveSessionId
+    effectiveSessionId,
+    useAgentLoop,
+    resolvedLocation: resolvedLoc,
+    userId: userId || null
   };
 }
 
@@ -643,7 +1018,7 @@ function generateContextualFallback(pipeline) {
     }
     if (pipeline.richCards?.type === 'calendar_applied') {
       const formattedDate = pipeline.richCards.data?.formattedDate || 'ngày mai';
-      return 'Tuyệt vời ' + userPronoun + ' ơi! ' + botPronoun + ' đã đồng bộ thành công ' + (pipeline.richCards.data?.appliedCount || '') + ' món ăn vào cơ sở dữ liệu Lịch ăn tháng ngày ' + formattedDate + '. ' + userPronoun + ' có thể mở trang Lịch ăn tháng để xem hoặc bắt đầu lập danh sách đi chợ nhé!';
+      return 'Tuyệt vời ' + userPronoun + ' ơi! ' + botPronoun + ' đã đồng bộ thành công ' + (pipeline.richCards.data?.appliedCount || '') + ' món ăn vào Lịch ăn tháng của bạn ngày ' + formattedDate + '. ' + userPronoun + ' có thể mở trang Lịch ăn tháng để xem hoặc bắt đầu lập danh sách đi chợ nhé!';
     }
     if (pipeline.richCards?.type === 'auth_required') {
       return 'Dạ ' + userPronoun + ' ơi, để lưu thực đơn này vào Lịch ăn tháng cá nhân và đồng bộ danh sách đi chợ, ' + userPronoun + ' vui lòng đăng nhập tài khoản FoodSaver nhé!';
@@ -654,77 +1029,584 @@ function generateContextualFallback(pipeline) {
     return 'Chào ' + userPronoun + '! ' + botPronoun + ' đã tính toán xong kế hoạch ăn uống cân đối dinh dưỡng và tiết kiệm theo đúng thực phẩm Việt Nam. ' + userPronoun + ' xem bảng chi tiết và bấm chọn các phương án bên dưới nhé!';
   }
 
+  if (pipeline.intent === 'DECLINE_PROPOSAL') {
+    return 'Ok ' + userPronoun + ', ' + botPronoun + ' chưa lưu thực đơn này đâu nhé! ' + userPronoun + ' muốn đổi sang món mặn, món nước hay ngân sách khác thì nhắn ' + botPronoun + ' gợi ý lại nha.';
+  }
+
   return 'Chào ' + userPronoun + '! ' + botPronoun + ' là Trợ lý Dinh dưỡng & Tài chính FoodSaver, luôn sẵn sàng hỗ trợ ' + userPronoun + ' lên kế hoạch chi tiêu ăn uống hợp lý và dinh dưỡng.';
 }
 
-export async function processChatMessage({ message, userId, sessionId, user = null }) {
-  const pipeline = await prepareChatPipeline({ message, userId, sessionId, user });
-
-  let replyText = '';
+async function findCompletedTurn(effectiveSessionId, clientTurnId) {
+  if (!clientTurnId) return null;
   try {
-    replyText = await generateLLMResponse({
-      systemPrompt: pipeline.systemPrompt,
-      messages: pipeline.llmMessages,
-      maxTokens: 1400,
-      temperature: 0.6
+    return await prisma.chatTurn.findUnique({
+      where: { sessionId_clientTurnId: { sessionId: effectiveSessionId, clientTurnId } }
     });
-  } catch (err) {
-    console.warn('[LLM Generate Error, using fallback]:', err.message);
-    replyText = generateContextualFallback(pipeline);
+  } catch {
+    return null;
+  }
+}
+
+async function upsertTurnRecord({
+  effectiveSessionId,
+  userId,
+  clientTurnId,
+  intent,
+  status,
+  finishReason = null,
+  content = '',
+  richCards = null,
+  quickSuggestions = null,
+  toolReceipt = null
+}) {
+  if (!clientTurnId) return null;
+  try {
+    return await prisma.chatTurn.upsert({
+      where: { sessionId_clientTurnId: { sessionId: effectiveSessionId, clientTurnId } },
+      update: {
+        intent,
+        status,
+        finishReason,
+        content,
+        richCards,
+        quickSuggestions,
+        ...(toolReceipt ? { toolReceipt } : {})
+      },
+      create: {
+        sessionId: effectiveSessionId,
+        userId: userId || null,
+        clientTurnId,
+        intent,
+        status,
+        finishReason,
+        content,
+        richCards,
+        quickSuggestions,
+        toolReceipt
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+function compactMessagesForContextLimit(llmMessages) {
+  if (!Array.isArray(llmMessages) || llmMessages.length <= 3) return llmMessages;
+  const recent = llmMessages.slice(-2);
+  const earlier = llmMessages.slice(0, -2);
+
+  const constraintHighlights = [];
+  const summaryLines = [];
+  for (const m of earlier) {
+    const text = String(m.content || '').trim();
+    if (!text) continue;
+    const label = m.role === 'assistant' ? 'Bot' : 'Khách';
+    summaryLines.push(`- ${label}: ${text.slice(0, 220)}${text.length > 220 ? '…' : ''}`);
+    if (m.role !== 'assistant' && /(\d+\s*(k|tr|triệu|ngày|người)|chay|dị ứng|kiêng)/i.test(text)) {
+      constraintHighlights.push(text.slice(0, 140));
+    }
   }
 
-  appendSessionTurn(pipeline.effectiveSessionId, 'assistant', replyText);
+  const constraintNote = constraintHighlights.length > 0
+    ? `\nRàng buộc đã nêu: ${constraintHighlights.join(' | ')}`
+    : '';
 
-  setImmediate(() => {
-    extractAndSaveMemoryAsync({
-      userId,
-      sessionId: pipeline.effectiveSessionId,
-      message
-    }).catch(err => console.warn('[Memory Extractor Async Error]:', err.message));
+  return [
+    {
+      role: 'user',
+      content: `[Tóm tắt hội thoại trước]:\n${summaryLines.join('\n')}${constraintNote}`
+    },
+    ...recent
+  ];
+}
+
+/**
+ * Bounded Tool-Calling Agent Loop (OpenAI/Groq tools protocol)
+ */
+export async function runBoundedAgentLoop({
+  systemPrompt,
+  messages,
+  runtimeCtx = {},
+  maxSteps = 4,
+  maxTokens = 1200,
+  temperature = 0.5,
+  signal = null
+}) {
+  const tools = getOpenAIToolDefinitions();
+  const loopMessages = [...messages];
+  let toolSteps = 0;
+  let collectedRichCard = null;
+
+  for (let step = 0; step < maxSteps; step++) {
+    const res = await generateLLMResponseWithMeta({
+      systemPrompt,
+      messages: loopMessages,
+      tools,
+      toolChoice: 'auto',
+      maxTokens,
+      temperature,
+      signal
+    });
+
+    if (!Array.isArray(res.toolCalls) || res.toolCalls.length === 0) {
+      return {
+        content: res.content || '',
+        finishReason: res.finishReason || 'stop',
+        toolSteps,
+        collectedRichCard
+      };
+    }
+
+    toolSteps += 1;
+    loopMessages.push({
+      role: 'assistant',
+      content: res.content || '',
+      tool_calls: res.toolCalls
+    });
+
+    for (const tc of res.toolCalls) {
+      const rawFnName = tc?.function?.name;
+      const fnName = String(rawFnName || '').replace(/^functions\//, '').trim();
+      const fnArgs = tc?.function?.arguments || '{}';
+      const result = await executeChatToolByName(fnName, fnArgs, runtimeCtx);
+
+      if ((fnName === 'search_marketplace_products' || fnName === 'search_rescue_deals') && result && !collectedRichCard) {
+        const deals = Array.isArray(result)
+          ? result
+          : (result.exactMatches?.length > 0 ? result.exactMatches : (result.widerOptions || []));
+        if (deals.length > 0) {
+          collectedRichCard = { type: 'deals_list', data: deals };
+        }
+      } else if (fnName === 'get_featured_stores' && result?.stores?.length > 0 && !collectedRichCard) {
+        collectedRichCard = {
+          type: 'featured_stores',
+          data: { searchedArea: result.searchedArea, stores: result.stores }
+        };
+      } else if (fnName === 'generate_meal_schedule' && result?.schedule && !collectedRichCard) {
+        collectedRichCard = { type: 'schedule_preview', data: result };
+      }
+
+      loopMessages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        name: rawFnName,
+        content: JSON.stringify(result).slice(0, 2500)
+      });
+    }
+  }
+
+  // Final synthesis turn without tools if maxSteps reached
+  const finalRes = await generateLLMResponseWithMeta({
+    systemPrompt,
+    messages: loopMessages,
+    maxTokens,
+    temperature,
+    signal
   });
+  return {
+    content: finalRes.content || '',
+    finishReason: finalRes.finishReason || 'stop',
+    toolSteps,
+    collectedRichCard
+  };
+}
+
+export async function getTurnStatusByClientTurnId({ userId, sessionId, clientTurnId }) {
+  const effectiveSessionId = getChatSessionId(userId, sessionId);
+  let turn = null;
+  try {
+    turn = await prisma.chatTurn.findFirst({
+      where: {
+        clientTurnId,
+        ...(userId ? { userId } : { sessionId: effectiveSessionId })
+      }
+    });
+  } catch {
+    turn = null;
+  }
+  return turn;
+}
+
+export async function processChatMessage({
+  message,
+  userId,
+  sessionId,
+  user = null,
+  authExpired = false,
+  clientTurnId = null,
+  action = null,
+  location = null,
+  clock = null
+}) {
+  const effectiveSessionId = getChatSessionId(userId, sessionId);
+  const existingTurn = await findCompletedTurn(effectiveSessionId, clientTurnId);
+  if (existingTurn && (existingTurn.status === 'COMPLETED' || existingTurn.toolReceipt)) {
+    return {
+      reply: existingTurn.content,
+      intent: existingTurn.intent,
+      richCards: existingTurn.richCards,
+      quickSuggestions: existingTurn.quickSuggestions || [],
+      turnId: clientTurnId,
+      status: existingTurn.status,
+      finishReason: existingTurn.finishReason || 'stop',
+      replayed: true
+    };
+  }
+
+  const pipeline = await prepareChatPipeline({
+    message,
+    userId,
+    sessionId,
+    user,
+    authExpired,
+    clientTurnId,
+    action,
+    location,
+    clock
+  });
+
+  let replyText = '';
+  let finishReason = 'stop';
+  let turnStatus = 'COMPLETED';
+
+  if (pipeline.directReply) {
+    replyText = pipeline.directReply;
+  } else if (pipeline.useAgentLoop) {
+    try {
+      const loopRes = await runBoundedAgentLoop({
+        systemPrompt: pipeline.systemPrompt,
+        messages: pipeline.llmMessages,
+        runtimeCtx: {
+          userId: userId || null,
+          sessionId: pipeline.effectiveSessionId,
+          existingProfile: pipeline.context?.profile || {},
+          resolvedLocation: pipeline.resolvedLocation || null
+        },
+        maxSteps: 4,
+        maxTokens: 1400,
+        temperature: 0.6
+      });
+      replyText = loopRes.content;
+      finishReason = loopRes.finishReason || 'stop';
+      if (loopRes.collectedRichCard && !pipeline.richCards) {
+        pipeline.richCards = loopRes.collectedRichCard;
+      }
+    } catch (err) {
+      if (err.isContextLengthError) {
+        try {
+          const compacted = compactMessagesForContextLimit(pipeline.llmMessages);
+          const retryRes = await generateLLMResponseWithMeta({
+            systemPrompt: pipeline.systemPrompt,
+            messages: compacted,
+            maxTokens: 1000,
+            temperature: 0.5
+          });
+          replyText = retryRes.content;
+          finishReason = retryRes.finishReason || 'stop';
+        } catch {
+          replyText = generateContextualFallback(pipeline);
+          finishReason = 'context_length_exceeded';
+        }
+      } else {
+        console.warn('[Agent Loop Error, using fallback]:', err.message);
+        replyText = generateContextualFallback(pipeline);
+      }
+    }
+  } else {
+    try {
+      const llmRes = await generateLLMResponseWithMeta({
+        systemPrompt: pipeline.systemPrompt,
+        messages: pipeline.llmMessages,
+        maxTokens: 1400,
+        temperature: 0.6
+      });
+      replyText = llmRes.content;
+      finishReason = llmRes.finishReason || 'stop';
+
+      // Bounded 1-shot continuation if truncated by max_tokens
+      if (finishReason === 'length' && replyText) {
+        try {
+          const cont = await generateLLMResponseWithMeta({
+            systemPrompt: pipeline.systemPrompt,
+            messages: [
+              ...pipeline.llmMessages,
+              { role: 'assistant', content: replyText },
+              { role: 'user', content: 'Hãy viết tiếp phần còn dang dở một cách ngắn gọn, không lặp lại.' }
+            ],
+            maxTokens: 500,
+            temperature: 0.5
+          });
+          if (cont.content) {
+            replyText = `${replyText}\n${cont.content}`.trim();
+            finishReason = cont.finishReason || 'stop';
+          }
+        } catch {
+          turnStatus = 'INTERRUPTED';
+        }
+      }
+    } catch (err) {
+      if (err.isContextLengthError) {
+        try {
+          const compacted = compactMessagesForContextLimit(pipeline.llmMessages);
+          const retryRes = await generateLLMResponseWithMeta({
+            systemPrompt: pipeline.systemPrompt,
+            messages: compacted,
+            maxTokens: 1000,
+            temperature: 0.5
+          });
+          replyText = retryRes.content;
+          finishReason = retryRes.finishReason || 'stop';
+        } catch {
+          replyText = generateContextualFallback(pipeline);
+          finishReason = 'context_length_exceeded';
+        }
+      } else {
+        console.warn('[LLM Generate Error, using fallback]:', err.message);
+        replyText = generateContextualFallback(pipeline);
+      }
+    }
+  }
+
+  if (finishReason === 'length') turnStatus = 'INTERRUPTED';
+  if (!replyText || !replyText.trim()) {
+    replyText = generateContextualFallback(pipeline);
+    turnStatus = 'COMPLETED';
+    finishReason = 'fallback_empty_reply';
+  }
+
+  await upsertTurnRecord({
+    effectiveSessionId: pipeline.effectiveSessionId,
+    userId,
+    clientTurnId,
+    intent: pipeline.intent,
+    status: turnStatus,
+    finishReason,
+    content: replyText,
+    richCards: pipeline.richCards,
+    quickSuggestions: pipeline.quickSuggestions,
+    toolReceipt: pipeline.richCards?.type === 'calendar_applied' ? pipeline.richCards.data : null
+  });
+
+  appendSessionTurn(pipeline.effectiveSessionId, 'assistant', replyText);
 
   return {
     reply: replyText,
     intent: pipeline.intent,
     richCards: pipeline.richCards,
     quickSuggestions: pipeline.quickSuggestions,
-    profileContext: pipeline.context.profile
+    profileContext: pipeline.context.profile,
+    turnId: clientTurnId,
+    status: turnStatus,
+    finishReason
   };
 }
 
 /**
- * SSE Streaming with LLM Responder
+ * SSE Streaming with LLM Responder (supports interruption recovery & clientTurnId idempotency)
  */
-export async function streamChatPipeline({ message, userId, sessionId, user = null, onToken }) {
-  const pipeline = await prepareChatPipeline({ message, userId, sessionId, user });
-
-  let fullReply = '';
-  try {
-    fullReply = await streamLLMResponse({
-      systemPrompt: pipeline.systemPrompt,
-      messages: pipeline.llmMessages,
-      onToken,
-      maxTokens: 1400,
-      temperature: 0.6
-    });
-  } catch (err) {
-    console.warn('[LLM Stream Error, using fallback]:', err.message);
-    fullReply = generateContextualFallback(pipeline);
-    if (onToken) onToken(fullReply);
+export async function streamChatPipeline({
+  message,
+  userId,
+  sessionId,
+  user = null,
+  authExpired = false,
+  clientTurnId = null,
+  action = null,
+  location = null,
+  clock = null,
+  signal = null,
+  onToken
+}) {
+  const effectiveSessionId = getChatSessionId(userId, sessionId);
+  const existingTurn = await findCompletedTurn(effectiveSessionId, clientTurnId);
+  if (existingTurn && (existingTurn.status === 'COMPLETED' || existingTurn.toolReceipt)) {
+    if (onToken && existingTurn.content) onToken(existingTurn.content);
+    let replayProfile = {};
+    if (userId) {
+      try {
+        const replayCtx = await buildContext({
+          userId,
+          sessionId: effectiveSessionId,
+          rawSessionId: sessionId || null,
+          currentMessage: message,
+          user
+        });
+        replayProfile = replayCtx.profile || {};
+      } catch {}
+    }
+    return {
+      pipeline: {
+        intent: existingTurn.intent,
+        richCards: existingTurn.richCards,
+        quickSuggestions: existingTurn.quickSuggestions || [],
+        context: { profile: replayProfile },
+        effectiveSessionId
+      },
+      fullReply: existingTurn.content,
+      finishReason: existingTurn.finishReason || 'stop',
+      status: existingTurn.status,
+      turnId: clientTurnId,
+      replayed: true
+    };
   }
 
-  appendSessionTurn(pipeline.effectiveSessionId, 'assistant', fullReply);
-
-  setImmediate(() => {
-    extractAndSaveMemoryAsync({
-      userId,
-      sessionId: pipeline.effectiveSessionId,
-      message
-    }).catch(err => console.warn('[Memory Extractor Async Error]:', err.message));
+  const pipeline = await prepareChatPipeline({
+    message,
+    userId,
+    sessionId,
+    user,
+    authExpired,
+    clientTurnId,
+    action,
+    location,
+    clock
   });
+
+  // Persist tool receipt immediately before LLM streaming so interrupt never loses committed calendar write
+  await upsertTurnRecord({
+    effectiveSessionId: pipeline.effectiveSessionId,
+    userId,
+    clientTurnId,
+    intent: pipeline.intent,
+    status: 'STREAMING',
+    content: '',
+    richCards: pipeline.richCards,
+    quickSuggestions: pipeline.quickSuggestions,
+    toolReceipt: pipeline.richCards?.type === 'calendar_applied' ? pipeline.richCards.data : null
+  });
+
+  let fullReply = '';
+  let finishReason = 'stop';
+  let status = 'COMPLETED';
+
+  if (pipeline.directReply) {
+    fullReply = pipeline.directReply;
+    if (onToken) onToken(fullReply);
+  } else if (pipeline.useAgentLoop) {
+    try {
+      const loopRes = await runBoundedAgentLoop({
+        systemPrompt: pipeline.systemPrompt,
+        messages: pipeline.llmMessages,
+        runtimeCtx: {
+          userId: userId || null,
+          sessionId: pipeline.effectiveSessionId,
+          existingProfile: pipeline.context?.profile || {},
+          resolvedLocation: pipeline.resolvedLocation || null
+        },
+        maxSteps: 4,
+        maxTokens: 1400,
+        temperature: 0.6,
+        signal
+      });
+      fullReply = loopRes.content || '';
+      finishReason = loopRes.finishReason || 'stop';
+      if (loopRes.collectedRichCard && !pipeline.richCards) {
+        pipeline.richCards = loopRes.collectedRichCard;
+      }
+      if (fullReply && onToken) onToken(fullReply);
+      if (finishReason === 'length' || finishReason === 'early_eof') {
+        status = 'INTERRUPTED';
+      }
+      if (!fullReply || !fullReply.trim()) {
+        fullReply = generateContextualFallback(pipeline);
+        if (onToken) onToken(fullReply);
+        status = 'COMPLETED';
+        finishReason = 'fallback_empty_stream';
+      }
+    } catch (err) {
+      if (err.name === 'AbortError' || signal?.aborted) {
+        status = 'ABORTED';
+        finishReason = 'aborted';
+      } else {
+        console.warn('[Agent Loop Stream Error, using fallback]:', err.message);
+        fullReply = generateContextualFallback(pipeline);
+        if (onToken) onToken(fullReply);
+      }
+    }
+  } else {
+    try {
+      const streamRes = await streamLLMResponseWithMeta({
+        systemPrompt: pipeline.systemPrompt,
+        messages: pipeline.llmMessages,
+        onToken: (tok) => {
+          fullReply += tok;
+          if (onToken) onToken(tok);
+        },
+        maxTokens: 1400,
+        temperature: 0.6,
+        signal
+      });
+      fullReply = streamRes.content || fullReply;
+      finishReason = streamRes.finishReason || 'stop';
+
+      if (finishReason === 'length' || finishReason === 'early_eof') {
+        status = 'INTERRUPTED';
+      }
+      if (!fullReply || !fullReply.trim()) {
+        fullReply = generateContextualFallback(pipeline);
+        if (onToken) onToken(fullReply);
+        status = 'COMPLETED';
+        finishReason = 'fallback_empty_stream';
+      }
+    } catch (err) {
+      if (err.name === 'AbortError' || signal?.aborted) {
+        status = 'ABORTED';
+        finishReason = 'aborted';
+      } else if (err.isContextLengthError) {
+        try {
+          const compacted = compactMessagesForContextLimit(pipeline.llmMessages);
+          const retryRes = await streamLLMResponseWithMeta({
+            systemPrompt: pipeline.systemPrompt,
+            messages: compacted,
+            onToken: (tok) => {
+              fullReply += tok;
+              if (onToken) onToken(tok);
+            },
+            maxTokens: 1000,
+            temperature: 0.5,
+            signal
+          });
+          fullReply = retryRes.content || fullReply;
+          finishReason = retryRes.finishReason || 'stop';
+        } catch {
+          fullReply = generateContextualFallback(pipeline);
+          if (onToken) onToken(fullReply);
+          finishReason = 'context_length_exceeded';
+        }
+      } else if (fullReply.trim().length > 0) {
+        // Partial stream already emitted before network/model drop -> preserve partial & mark INTERRUPTED
+        status = 'INTERRUPTED';
+        finishReason = 'stream_error';
+      } else {
+        console.warn('[LLM Stream Error, using fallback]:', err.message);
+        fullReply = generateContextualFallback(pipeline);
+        if (onToken) onToken(fullReply);
+      }
+    }
+  }
+
+  await upsertTurnRecord({
+    effectiveSessionId: pipeline.effectiveSessionId,
+    userId,
+    clientTurnId,
+    intent: pipeline.intent,
+    status,
+    finishReason,
+    content: fullReply,
+    richCards: pipeline.richCards,
+    quickSuggestions: pipeline.quickSuggestions,
+    toolReceipt: pipeline.richCards?.type === 'calendar_applied' ? pipeline.richCards.data : null
+  });
+
+  if (fullReply) {
+    appendSessionTurn(pipeline.effectiveSessionId, 'assistant', fullReply);
+  }
 
   return {
     pipeline,
-    fullReply
+    fullReply,
+    finishReason,
+    status,
+    turnId: clientTurnId
   };
 }

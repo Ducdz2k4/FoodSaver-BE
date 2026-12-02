@@ -28,10 +28,15 @@ export const PartnerController = {
   }),
 
   getAllPartners: asyncHandler(async (req, res) => {
-    const result = await PartnerService.getPartners({ status: req.query.status });
+    const result = await PartnerService.getPartners({
+      status: req.query.status,
+      suspended: req.query.suspended,
+      search: req.query.search
+    });
     return ApiResponse.success(res, {
       message: 'Lấy danh sách hồ sơ đối tác thành công',
-      data: result
+      data: result.partners,
+      meta: result.meta
     });
   }),
 
@@ -40,6 +45,22 @@ export const PartnerController = {
     const actionLabel = req.body.status === 'VERIFIED' ? 'Phê duyệt' : 'Từ chối';
     return ApiResponse.success(res, {
       message: `${actionLabel} hồ sơ đối tác thành công`,
+      data: result
+    });
+  }),
+
+  suspendPartner: asyncHandler(async (req, res) => {
+    const result = await PartnerService.suspendPartner(req.params.id, req.user, req.body);
+    return ApiResponse.success(res, {
+      message: 'Đã tạm đình chỉ quyền bán của cơ sở sau hậu kiểm',
+      data: result
+    });
+  }),
+
+  restorePartner: asyncHandler(async (req, res) => {
+    const result = await PartnerService.restorePartner(req.params.id, req.user, req.body || {});
+    return ApiResponse.success(res, {
+      message: 'Đã khôi phục quyền bán cho cơ sở đối tác',
       data: result
     });
   }),
@@ -75,6 +96,30 @@ export const PartnerController = {
     const result = await PartnerService.updateMyPartnerProfile(req.user.id, req.body);
     return ApiResponse.success(res, {
       message: 'Cập nhật cài đặt cửa hàng thành công',
+      data: result
+    });
+  }),
+
+  addMyBranch: asyncHandler(async (req, res) => {
+    const result = await PartnerService.addMyBranch(req.user.id, req.body);
+    return ApiResponse.created(res, {
+      message: 'Đã thêm chi nhánh mới thành công',
+      data: result
+    });
+  }),
+
+  updateMyBranch: asyncHandler(async (req, res) => {
+    const result = await PartnerService.updateMyBranch(req.user.id, req.params.branchId, req.body);
+    return ApiResponse.success(res, {
+      message: 'Cập nhật thông tin chi nhánh thành công',
+      data: result
+    });
+  }),
+
+  deleteMyBranch: asyncHandler(async (req, res) => {
+    const result = await PartnerService.deleteMyBranch(req.user.id, req.params.branchId);
+    return ApiResponse.success(res, {
+      message: 'Đã ngưng hoạt động chi nhánh thành công',
       data: result
     });
   }),

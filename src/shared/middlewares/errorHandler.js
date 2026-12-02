@@ -35,11 +35,11 @@ const handlePrismaKnownRequestError = (err) => {
     case 'P2000':
       return ApiError.badRequest('Giá trị truyền vào vượt quá độ dài tối đa cho phép');
     case 'P1001':
-      return ApiError.internal('Không thể kết nối tới cơ sở dữ liệu MySQL');
+      return ApiError.internal('Hệ thống đang tạm thời gián đoạn, vui lòng thử lại sau');
     case 'P2034':
       return ApiError.conflict('Dữ liệu đang được cập nhật. Vui lòng thử lại');
     default:
-      return ApiError.internal('Lỗi truy vấn cơ sở dữ liệu');
+      return ApiError.internal('Không thể xử lý yêu cầu lúc này, vui lòng thử lại');
   }
 };
 
@@ -68,9 +68,9 @@ export const errorHandler = (err, req, res, _next) => {
   if (err.name === 'PrismaClientKnownRequestError') {
     error = handlePrismaKnownRequestError(err);
   } else if (err.name === 'PrismaClientValidationError') {
-    error = ApiError.badRequest('Tham số truy vấn cơ sở dữ liệu không hợp lệ');
+    error = ApiError.badRequest('Dữ liệu gửi lên không hợp lệ');
   } else if (err.name === 'PrismaClientInitializationError') {
-    error = ApiError.internal('Không thể khởi tạo kết nối cơ sở dữ liệu MySQL');
+    error = ApiError.internal('Hệ thống đang khởi động hoặc bảo trì, vui lòng thử lại sau');
   }
 
   const statusCode = error.statusCode || error.status || HttpStatus.INTERNAL_SERVER_ERROR;
