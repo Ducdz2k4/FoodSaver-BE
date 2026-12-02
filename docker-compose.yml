@@ -3,15 +3,28 @@ services:
     image: mysql:8.0
     container_name: foodsaver-mysql
     restart: unless-stopped
+    command: --innodb-buffer-pool-size=512M --max-connections=100 --performance-schema=OFF
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_password_123}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-foodsaver_db}
       MYSQL_USER: ${MYSQL_USER:-foodsaver_user}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-foodsaver_password}
     ports:
-      - "${MYSQL_PORT:-3306}:3306"
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:
-      - mysql_data:/var/lib/mysql
+      - ${FOODSAVER_DATA_DIR:-/opt/foodsaver/data}/mysql:/var/lib/mysql
+    mem_limit: 1536m
+    mem_reservation: 512m
+    cpus: "0.50"
+    cpu_shares: 512
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - foodsaver_net
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p$${MYSQL_ROOT_PASSWORD:-root_password_123}"]
       interval: 10s
@@ -29,14 +42,30 @@ services:
       - .env
     environment:
       NODE_ENV: production
-      PORT: 5000
+      PORT: ${PORT:-5000}
+      NODE_OPTIONS: "--max-old-space-size=1024"
       DATABASE_URL: mysql://${MYSQL_USER:-foodsaver_user}:${MYSQL_PASSWORD:-foodsaver_password}@mysql:3306/${MYSQL_DATABASE:-foodsaver_db}
     ports:
       - "${PORT:-5000}:5000"
+    volumes:
+      - ${FOODSAVER_DATA_DIR:-/opt/foodsaver/data}/uploads:/app/uploads
+    mem_limit: 1536m
+    mem_reservation: 256m
+    cpus: "0.75"
+    cpu_shares: 512
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - foodsaver_net
     depends_on:
       mysql:
         condition: service_healthy
 
-volumes:
-  mysql_data:
-    driver: local
+networks:
+  foodsaver_net:
+    name: foodsaver_net
+    external: true

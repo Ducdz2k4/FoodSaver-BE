@@ -19,7 +19,11 @@ COPY . .
 
 ENV NODE_ENV=production
 ENV PORT=5000
+ENV NODE_OPTIONS="--max-old-space-size=1024"
 
 EXPOSE 5000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:5000/health >/dev/null || exit 1
 
 CMD ["npm", "start"]
