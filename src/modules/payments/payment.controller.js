@@ -116,6 +116,10 @@ export const paymentController = {
       throw ApiError.notFound('Không tìm thấy thông tin đơn hàng');
     }
 
+    if (order.customerId !== req.user.id && !['ADMIN', 'SYS_ADMIN'].includes(req.user.role)) {
+      throw ApiError.forbidden('Bạn không có quyền truy cập thông tin thanh toán của đơn hàng này');
+    }
+
     const qrUrl = XGateService.generateVietQrUrl({
       amount: Number(order.totalPrice),
       orderNumber: order.orderNumber

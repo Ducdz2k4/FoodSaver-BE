@@ -9,7 +9,7 @@ router.post('/webhook', paymentController.webhook);
 
 // 2. Lấy cấu hình tài khoản ngân hàng & QR Code thanh toán - Public
 router.get('/bank-config', paymentController.getBankConfig);
-router.get('/vietqr/:orderId', paymentController.getVietQr);
+router.get('/vietqr/:orderId', authenticate, paymentController.getVietQr);
 
 // 3. Khách hàng bấm xác thực thanh toán tức thì qua xGate API
 router.post('/verify-order/:orderId', authenticate, paymentController.verifyOrder);
