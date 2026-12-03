@@ -55,10 +55,8 @@ export const RescueService = {
           return minsLeft <= 120 && minsLeft > 0;
         });
 
-    const proposals = await prisma.rescueProposal.findMany({
-      where: { partnerId: partner.id },
-      orderBy: { computedAt: 'desc' },
-      take: 30,
+    const proposalQuery = {
+      orderBy: [{ computedAt: 'desc' }, { id: 'desc' }],
       include: {
         listing: {
           select: {
@@ -77,7 +75,19 @@ export const RescueService = {
           }
         }
       }
-    });
+    };
+    const [pending, history] = await Promise.all([
+      prisma.rescueProposal.findMany({
+        ...proposalQuery,
+        where: { partnerId: partner.id, status: 'PENDING', listingId: { in: listings.map((l) => l.id) } }
+      }),
+      prisma.rescueProposal.findMany({
+        ...proposalQuery,
+        where: { partnerId: partner.id, status: { not: 'PENDING' } },
+        take: 30
+      })
+    ]);
+    const proposals = [...pending, ...history].sort((a, b) => b.computedAt - a.computedAt);
 
     return {
       partner: {
@@ -105,6 +115,7 @@ export const RescueService = {
           expiryAt: l.expiryAt.toISOString(),
           minutesRemaining: Math.max(0, Math.round((endAt.getTime() - now.getTime()) / 60000)),
           boostedUntil: l.boostedUntil ? l.boostedUntil.toISOString() : null,
+          boostedByProposalId: l.boostedByProposalId ?? null,
           version: l.version,
           status: l.status
         };
