@@ -51,6 +51,7 @@ partnerOrderRouter.use(authenticate, requireVerifiedPartner);
 partnerOrderRouter.post('/:id/bargain-respond', validate(respondBargainSchema), OrderController.respondBargain);
 partnerOrderRouter.get('/:id/safety-report', SafetyReportController.getReportByOrder);
 partnerOrderRouter.get('/stats', OrderController.getPartnerDashboardStats);
+partnerOrderRouter.get('/revenue-analytics', OrderController.getPartnerRevenueAnalytics);
 partnerOrderRouter.get('/', OrderController.getPartnerOrders);
 partnerOrderRouter.patch('/:id/status', validate(updateOrderStatusSchema), OrderController.updatePartnerOrderStatus);
 partnerOrderRouter.patch('/:id/handover', validate(confirmHandoverSchema), OrderController.confirmHandover);

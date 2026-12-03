@@ -878,6 +878,145 @@ export const OrderService = {
     };
   },
 
+  async getPartnerRevenueAnalytics(userId, { period = '30d' } = {}) {
+    const partnerProfile = await prisma.partnerProfile.findUnique({
+      where: { userId },
+      select: { id: true, businessName: true }
+    });
+    if (!partnerProfile) throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
+
+    const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
+    const now = new Date();
+    const vnOffsetMs = 7 * 60 * 60 * 1000;
+    const vnNow = new Date(now.getTime() + vnOffsetMs);
+    const vnTodayStart = new Date(Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate(), 0, 0, 0) - vnOffsetMs);
+    const periodStart = new Date(vnTodayStart.getTime() - (days - 1) * 24 * 60 * 60 * 1000);
+
+    const completedOrders = await prisma.order.findMany({
+      where: {
+        listing: { partnerId: partnerProfile.id },
+        status: 'COMPLETED',
+        OR: [
+          { completedAt: { gte: periodStart } },
+          { completedAt: null, updatedAt: { gte: periodStart } }
+        ]
+      },
+      select: {
+        id: true,
+        quantity: true,
+        merchandiseTotal: true,
+        serviceFee: true,
+        paymentMethod: true,
+        completedAt: true,
+        updatedAt: true,
+        listingId: true,
+        listing: { select: { title: true } }
+      },
+      orderBy: { createdAt: 'asc' }
+    });
+
+    // Build continuous daily buckets in Vietnam timezone
+    const dailyMap = new Map();
+    for (let i = 0; i < days; i++) {
+      const dayUtc = new Date(periodStart.getTime() + i * 24 * 60 * 60 * 1000 + vnOffsetMs);
+      const yyyy = dayUtc.getUTCFullYear();
+      const mm = String(dayUtc.getUTCMonth() + 1).padStart(2, '0');
+      const dd = String(dayUtc.getUTCDate()).padStart(2, '0');
+      const key = `${yyyy}-${mm}-${dd}`;
+      dailyMap.set(key, {
+        date: key,
+        label: `${dd}/${mm}`,
+        gmv: 0,
+        platformFee: 0,
+        netRevenue: 0,
+        ordersCount: 0,
+        portionsCount: 0
+      });
+    }
+
+    let totalGmv = 0;
+    let totalPlatformFee = 0;
+    let totalPortions = 0;
+    let onlineGmv = 0;
+    let onlineOrders = 0;
+    let codGmv = 0;
+    let codOrders = 0;
+    const byListing = new Map();
+
+    for (const o of completedOrders) {
+      const refDate = o.completedAt || o.updatedAt;
+      const vnRef = new Date(new Date(refDate).getTime() + vnOffsetMs);
+      const key = `${vnRef.getUTCFullYear()}-${String(vnRef.getUTCMonth() + 1).padStart(2, '0')}-${String(vnRef.getUTCDate()).padStart(2, '0')}`;
+
+      const gmv = Number(o.merchandiseTotal || 0);
+      const fee = Number(o.serviceFee || 0);
+      const net = Math.max(0, gmv - fee);
+      const qty = Number(o.quantity || 0);
+
+      totalGmv += gmv;
+      totalPlatformFee += fee;
+      totalPortions += qty;
+
+      if (['COD', 'CASH'].includes(o.paymentMethod)) {
+        codGmv += gmv;
+        codOrders += 1;
+      } else {
+        onlineGmv += gmv;
+        onlineOrders += 1;
+      }
+
+      const bucket = dailyMap.get(key);
+      if (bucket) {
+        bucket.gmv += gmv;
+        bucket.platformFee += fee;
+        bucket.netRevenue += net;
+        bucket.ordersCount += 1;
+        bucket.portionsCount += qty;
+      }
+
+      const prevL = byListing.get(o.listingId) || {
+        listingId: o.listingId,
+        title: o.listing?.title || 'Món giải cứu',
+        ordersCount: 0,
+        portionsCount: 0,
+        gmv: 0,
+        netRevenue: 0
+      };
+      prevL.ordersCount += 1;
+      prevL.portionsCount += qty;
+      prevL.gmv += gmv;
+      prevL.netRevenue += net;
+      byListing.set(o.listingId, prevL);
+    }
+
+    const totalNetRevenue = Math.max(0, totalGmv - totalPlatformFee);
+    const totalOrders = completedOrders.length;
+    const topListings = Array.from(byListing.values())
+      .sort((a, b) => b.netRevenue - a.netRevenue)
+      .slice(0, 5);
+
+    return {
+      period: `${days}d`,
+      asOf: now.toISOString(),
+      summary: {
+        totalGmv,
+        totalPlatformFee,
+        totalNetRevenue,
+        totalOrders,
+        totalPortions,
+        avgOrderValue: totalOrders > 0 ? Math.round(totalGmv / totalOrders) : 0
+      },
+      paymentBreakdown: {
+        onlineGmv,
+        onlineOrders,
+        codGmv,
+        codOrders
+      },
+      dailySeries: Array.from(dailyMap.values()),
+      topListings
+    };
+  },
+
   async getPartnerOrders(userId, { status, search, fulfillmentType, page = 1, limit = 20 } = {}) {
     const partnerProfile = await prisma.partnerProfile.findUnique({
       where: { userId }

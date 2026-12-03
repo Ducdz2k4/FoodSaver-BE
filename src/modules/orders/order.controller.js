@@ -98,6 +98,14 @@ export const OrderController = {
     });
   }),
 
+  getPartnerRevenueAnalytics: asyncHandler(async (req, res) => {
+    const analytics = await OrderService.getPartnerRevenueAnalytics(req.user.id, req.query);
+    return ApiResponse.success(res, {
+      message: 'Thống kê doanh thu đối tác',
+      data: analytics
+    });
+  }),
+
   getPartnerOrders: asyncHandler(async (req, res) => {
     const result = await OrderService.getPartnerOrders(req.user.id, req.query);
     return ApiResponse.success(res, {
