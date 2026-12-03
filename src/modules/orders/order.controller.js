@@ -90,6 +90,14 @@ export const OrderController = {
     });
   }),
 
+  getPartnerDashboardStats: asyncHandler(async (req, res) => {
+    const stats = await OrderService.getPartnerDashboardStats(req.user.id, req.query);
+    return ApiResponse.success(res, {
+      message: 'Thống kê tổng quan đối tác',
+      data: stats
+    });
+  }),
+
   getPartnerOrders: asyncHandler(async (req, res) => {
     const result = await OrderService.getPartnerOrders(req.user.id, req.query);
     return ApiResponse.success(res, {

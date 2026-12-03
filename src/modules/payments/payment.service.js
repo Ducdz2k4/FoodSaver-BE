@@ -2,6 +2,7 @@ import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
 import { LedgerService } from '../ledger/ledger.service.js';
 import { emitToUser, emitToPartner } from '../../config/socket.js';
+import { TelegramService } from '../telegram/telegram.service.js';
 
 export const PaymentService = {
   /**
@@ -265,6 +266,7 @@ export const PaymentService = {
         amount: Number(amount)
       };
       emitToPartner(result.order.listing.partnerId, 'PAYMENT_SUCCESS', { ...payload, method: 'ONLINE' });
+      void TelegramService.notifyPartnerNewOrder(result.order.listing.partnerId, result.order);
       emitToUser(result.order.customerId, 'PAYMENT_SUCCESS', payload);
     }
     return result;

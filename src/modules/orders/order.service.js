@@ -1,6 +1,7 @@
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
 import { emitToUser, emitToPartner } from '../../config/socket.js';
+import { TelegramService } from '../telegram/telegram.service.js';
 import { OrderStateMachine } from './orderStateMachine.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { LedgerService } from '../ledger/ledger.service.js';
@@ -286,6 +287,10 @@ export const OrderService = {
       pickupTimeWindow: newOrder.pickupTimeWindow,
       pickupOtp: newOrder.pickupOtp
     });
+
+    if (newOrder.status === 'PENDING') {
+      void TelegramService.notifyPartnerNewOrder(newOrder.listing.partnerId, newOrder);
+    }
 
     return formatOrderResponse(newOrder);
   },
@@ -782,19 +787,124 @@ export const OrderService = {
     return formatOrderResponse(o);
   },
 
-  async getPartnerOrders(userId, { status, page = 1, limit = 20 } = {}) {
+  async getPartnerDashboardStats(userId, { period = 'today' } = {}) {
+    const partnerProfile = await prisma.partnerProfile.findUnique({
+      where: { userId },
+      select: { id: true }
+    });
+    if (!partnerProfile) throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
+
+    const now = new Date();
+    // Compute Vietnam (UTC+7) start of day
+    const vnOffsetMs = 7 * 60 * 60 * 1000;
+    const vnNow = new Date(now.getTime() + vnOffsetMs);
+    const vnStartOfDay = new Date(Date.UTC(vnNow.getUTCFullYear(), vnNow.getUTCMonth(), vnNow.getUTCDate(), 0, 0, 0) - vnOffsetMs);
+
+    let periodStart = null;
+    if (period === 'today') {
+      periodStart = vnStartOfDay;
+    } else if (period === '7d') {
+      periodStart = new Date(vnStartOfDay.getTime() - 6 * 24 * 60 * 60 * 1000);
+    } else if (period === '30d') {
+      periodStart = new Date(vnStartOfDay.getTime() - 29 * 24 * 60 * 60 * 1000);
+    }
+
+    const baseOrderWhere = { listing: { partnerId: partnerProfile.id } };
+    const completedWhere = {
+      ...baseOrderWhere,
+      status: 'COMPLETED',
+      ...(periodStart ? { OR: [{ completedAt: { gte: periodStart } }, { completedAt: null, updatedAt: { gte: periodStart } }] } : {})
+    };
+
+    const twoHoursLater = new Date(now.getTime() + 2 * 60 * 60 * 1000);
+
+    const [
+      pendingOrdersCount,
+      preparingOrdersCount,
+      readyOrdersCount,
+      deliveringOrdersCount,
+      closingSoonListingsCount,
+      completedAgg
+    ] = await Promise.all([
+      prisma.order.count({ where: { ...baseOrderWhere, status: { in: ['PENDING', 'PAID'] } } }),
+      prisma.order.count({ where: { ...baseOrderWhere, status: { in: ['ACCEPTED', 'PREPARING'] } } }),
+      prisma.order.count({ where: { ...baseOrderWhere, status: 'READY' } }),
+      prisma.order.count({ where: { ...baseOrderWhere, status: 'HANDED_OVER' } }),
+      prisma.listing.count({
+        where: {
+          partnerId: partnerProfile.id,
+          status: { in: ['AVAILABLE', 'EXPIRING_SOON'] },
+          hiddenByAdmin: false,
+          safetySuspended: false,
+          quantity: { gt: 0 },
+          expiryAt: { gt: now, lte: twoHoursLater }
+        }
+      }),
+      prisma.order.aggregate({
+        where: completedWhere,
+        _count: { _all: true },
+        _sum: {
+          quantity: true,
+          merchandiseTotal: true,
+          serviceFee: true
+        }
+      })
+    ]);
+
+    const gmv = Number(completedAgg._sum.merchandiseTotal || 0);
+    const platformFee = Number(completedAgg._sum.serviceFee || 0);
+    const netRevenue = Math.max(0, gmv - platformFee);
+    const totalSavedPortions = Number(completedAgg._sum.quantity || 0);
+    const completedOrdersCount = Number(completedAgg._count._all || 0);
+
+    return {
+      period,
+      asOf: now.toISOString(),
+      current: {
+        pendingOrdersCount,
+        preparingOrdersCount,
+        readyOrdersCount,
+        deliveringOrdersCount,
+        closingSoonListingsCount
+      },
+      periodStats: {
+        completedOrdersCount,
+        totalSavedPortions,
+        gmv,
+        platformFee,
+        netRevenue,
+        co2AvoidedKg: Math.round(totalSavedPortions * 2.5)
+      }
+    };
+  },
+
+  async getPartnerOrders(userId, { status, search, fulfillmentType, page = 1, limit = 20 } = {}) {
     const partnerProfile = await prisma.partnerProfile.findUnique({
       where: { userId }
     });
     if (!partnerProfile) throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (pageNum - 1) * limitNum;
     const where = { listing: { partnerId: partnerProfile.id } };
 
     if (status && status !== 'ALL') {
       where.status = status;
+    }
+
+    if (fulfillmentType && fulfillmentType !== 'ALL') {
+      where.fulfillmentType = fulfillmentType;
+    }
+
+    if (search && String(search).trim()) {
+      const q = String(search).trim();
+      where.OR = [
+        { orderNumber: { contains: q } },
+        { customer: { fullName: { contains: q } } },
+        { customer: { phone: { contains: q } } },
+        { listing: { title: { contains: q } } }
+      ];
     }
 
     const [orders, total] = await Promise.all([
