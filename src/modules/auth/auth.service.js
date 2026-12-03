@@ -114,19 +114,25 @@ export const AuthService = {
       }
 
       const isFirstGoogleLogin = !user.googleId;
+      const needsPasswordSetup = !user.password || user.password === '';
       if (isFirstGoogleLogin) {
         await prisma.user.update({
           where: { id: user.id },
-          data: { googleId, emailVerified: true, status: 'ACTIVE', passwordSetupRequired: true }
+          data: {
+            googleId,
+            emailVerified: true,
+            status: 'ACTIVE',
+            ...(needsPasswordSetup ? { passwordSetupRequired: true } : {})
+          }
         });
         user.googleId = googleId;
         user.emailVerified = true;
         user.status = 'ACTIVE';
       }
 
-      if (isFirstGoogleLogin) user.passwordSetupRequired = true;
+      if (needsPasswordSetup) user.passwordSetupRequired = true;
 
-      if (isFirstGoogleLogin || user.passwordSetupRequired || !user.password || user.password === '') {
+      if (user.passwordSetupRequired || needsPasswordSetup) {
         const tokenPayload = { id: user.id, email: user.email, role: user.role };
         const accessToken = generateAccessToken(tokenPayload);
         const refreshToken = generateRefreshToken(tokenPayload);
