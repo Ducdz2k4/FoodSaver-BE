@@ -11,6 +11,15 @@ export const ledgerController = {
     });
   }),
 
+  getPartnerPayouts: asyncHandler(async (req, res) => {
+    const result = await LedgerService.getPartnerPayouts(req.user.id, req.query);
+    return ApiResponse.success(res, {
+      message: 'Danh sách yêu cầu rút tiền của quán',
+      data: result.payouts,
+      meta: result.meta
+    });
+  }),
+
   requestPayout: asyncHandler(async (req, res) => {
     const payout = await LedgerService.requestPayout(req.user.id, req.body);
     return ApiResponse.success(res, {

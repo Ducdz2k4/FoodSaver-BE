@@ -1,6 +1,7 @@
 import ngeohash from 'ngeohash';
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
+import { blocksAllSales } from '../../shared/utils/partnerSales.js';
 
 function normalizeBranchInputs(data) {
   const rawBranches = Array.isArray(data.branches) && data.branches.length > 0
@@ -794,6 +795,9 @@ export const PartnerService = {
     }
 
     if (data.isOpen !== undefined) {
+      if (Boolean(data.isOpen) && blocksAllSales(profile)) {
+        throw ApiError.forbidden('Cửa hàng đang bị tạm đình chỉ sau hậu kiểm, không thể tự mở bán lại. Vui lòng xem kết luận sự cố.');
+      }
       updateData.isOpen = Boolean(data.isOpen);
     }
 
@@ -808,10 +812,34 @@ export const PartnerService = {
     };
     updateData.metadata = newMeta;
 
-    return prisma.partnerProfile.update({
+    const updatedProfile = await prisma.partnerProfile.update({
       where: { id: profile.id },
       data: updateData
     });
+
+    if (data.isOpen === true) {
+      const now = new Date();
+      await Promise.all([
+        prisma.listing.updateMany({
+          where: {
+            partnerId: profile.id,
+            status: { in: ['AVAILABLE', 'EXPIRING_SOON'] },
+            expiryAt: { lte: now }
+          },
+          data: { status: 'EXPIRED', boostedUntil: null }
+        }),
+        prisma.listing.updateMany({
+          where: {
+            partnerId: profile.id,
+            status: { in: ['AVAILABLE', 'EXPIRING_SOON'] },
+            quantity: { lte: 0 }
+          },
+          data: { status: 'SOLD_OUT', boostedUntil: null }
+        })
+      ]);
+    }
+
+    return updatedProfile;
   },
 
   async addMyBranch(userId, data) {
@@ -893,7 +921,7 @@ export const PartnerService = {
   /**
    * Lấy danh sách đánh giá của quán đối tác hiện tại
    */
-  async getMyPartnerReviews(userId, { page = 1, limit = 20 } = {}) {
+  async getMyPartnerReviews(userId, { page = 1, limit = 20, search = '', rating, unrepliedOnly } = {}) {
     const profile = await prisma.partnerProfile.findUnique({
       where: { userId }
     });
@@ -902,13 +930,37 @@ export const PartnerService = {
       throw ApiError.notFound('Chưa tìm thấy hồ sơ đối tác');
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (pageNum - 1) * limitNum;
 
-    const [reviews, total] = await Promise.all([
+    const baseWhere = { partnerId: profile.id };
+    const filteredWhere = { ...baseWhere };
+
+    if (rating !== undefined && rating !== '' && rating !== 'ALL') {
+      const r = parseInt(rating, 10);
+      if (r >= 1 && r <= 5) {
+        filteredWhere.rating = r;
+      }
+    }
+
+    if (unrepliedOnly === true || unrepliedOnly === 'true') {
+      filteredWhere.replyText = null;
+    }
+
+    if (search && String(search).trim()) {
+      const q = String(search).trim();
+      filteredWhere.OR = [
+        { comment: { contains: q } },
+        { customer: { fullName: { contains: q } } },
+        { order: { orderNumber: { contains: q } } },
+        { order: { listing: { title: { contains: q } } } }
+      ];
+    }
+
+    const [reviews, total, aggregate, cleanCount, totalAll, unrepliedCount, starGroups] = await Promise.all([
       prisma.orderReview.findMany({
-        where: { partnerId: profile.id },
+        where: filteredWhere,
         skip,
         take: limitNum,
         orderBy: { createdAt: 'desc' },
@@ -922,26 +974,40 @@ export const PartnerService = {
           }
         }
       }),
-      prisma.orderReview.count({ where: { partnerId: profile.id } })
+      prisma.orderReview.count({ where: filteredWhere }),
+      prisma.orderReview.aggregate({
+        where: baseWhere,
+        _avg: { rating: true },
+        _count: true
+      }),
+      prisma.orderReview.count({
+        where: { ...baseWhere, packagingClean: true }
+      }),
+      prisma.orderReview.count({ where: baseWhere }),
+      prisma.orderReview.count({ where: { ...baseWhere, replyText: null } }),
+      prisma.orderReview.groupBy({
+        by: ['rating'],
+        where: baseWhere,
+        _count: { rating: true }
+      })
     ]);
 
-    const aggregate = await prisma.orderReview.aggregate({
-      where: { partnerId: profile.id },
-      _avg: { rating: true },
-      _count: true
-    });
+    const ratingDistribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    for (const g of starGroups) {
+      if (g.rating >= 1 && g.rating <= 5) {
+        ratingDistribution[g.rating] = g._count.rating;
+      }
+    }
 
-    // Tính tỷ lệ đóng gói sạch sẽ
-    const cleanCount = await prisma.orderReview.count({
-      where: { partnerId: profile.id, packagingClean: true }
-    });
-    const packagingCleanPercentage = total > 0 ? Math.round((cleanCount / total) * 100) : 100;
+    const packagingCleanPercentage = totalAll > 0 ? Math.round((cleanCount / totalAll) * 100) : null;
 
     return {
       reviews,
       total,
-      avgRating: aggregate._avg.rating ? Number(aggregate._avg.rating.toFixed(1)) : 5.0,
-      totalReviews: aggregate._count || 0,
+      avgRating: totalAll > 0 && aggregate._avg.rating !== null ? Number(aggregate._avg.rating.toFixed(2)) : null,
+      totalReviews: totalAll,
+      unrepliedCount,
+      ratingDistribution,
       packagingCleanPercentage,
       page: pageNum,
       limit: limitNum,

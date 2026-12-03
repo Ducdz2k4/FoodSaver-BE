@@ -501,8 +501,8 @@ export const LedgerService = {
     }
 
     const amt = Number(amount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      throw ApiError.badRequest('Số tiền rút phải lớn hơn 0');
+    if (!Number.isFinite(amt) || amt <= 0 || !Number.isInteger(amt)) {
+      throw ApiError.badRequest('Số tiền rút phải là số nguyên dương (VND)');
     }
 
     const policy = await AdminStatsService.getEffectivePolicy();
@@ -614,10 +614,17 @@ export const LedgerService = {
       throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
     }
 
-    const offsets = await prisma.ledgerTransaction.findMany({
-      where: { partnerId: partner.id, type: COD_OFFSET },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 15
-    });
+    const [offsets, pendingPayoutAgg] = await Promise.all([
+      prisma.ledgerTransaction.findMany({
+        where: { partnerId: partner.id, type: COD_OFFSET },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 15
+      }),
+      prisma.payout.aggregate({
+        where: { partnerId: partner.id, status: { in: OPEN_PAYOUTS } },
+        _sum: { amount: true }
+      })
+    ]);
     const wallet = partner.wallet || { availableBalance: 0, pendingBalance: 0 };
     const receivable = partner.receivable || { debtBalance: 0, debtLimit: 500000, isSuspended: false };
 
@@ -629,6 +636,7 @@ export const LedgerService = {
       minPayoutAmount: Number(policy.minPayoutAmount || 50000),
       availableBalance: Number(wallet.availableBalance || 0),
       pendingBalance: Number(wallet.pendingBalance || 0),
+      pendingPayoutBalance: Number(pendingPayoutAgg._sum.amount || 0),
       cashDebtBalance: Number(receivable.debtBalance || 0),
       partnerWalletAutomation: policy.partnerWalletAutomation,
       recentCodOffsets: offsets.map((row) => ({
@@ -653,6 +661,70 @@ export const LedgerService = {
         processedAt: p.processedAt ? p.processedAt.toISOString() : null,
         createdAt: p.createdAt.toISOString()
       }))
+    };
+  },
+
+  /**
+   * Tra cứu danh sách yêu cầu rút tiền của chính đối tác (không giới hạn 10-15 dòng)
+   */
+  async getPartnerPayouts(userId, { search = '', status, fromDate, toDate, page = 1, limit = 15 } = {}) {
+    const partner = await prisma.partnerProfile.findUnique({ where: { userId }, select: { id: true } });
+    if (!partner) {
+      throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác');
+    }
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 15));
+    const skip = (pageNum - 1) * limitNum;
+
+    const where = { partnerId: partner.id };
+    if (status && status !== 'ALL') {
+      where.status = status;
+    }
+    if (search && String(search).trim()) {
+      const q = String(search).trim();
+      where.OR = [
+        { payoutNumber: { contains: q } },
+        { bankReferenceCode: { contains: q } },
+        { bankName: { contains: q } }
+      ];
+    }
+    if (fromDate || toDate) {
+      where.createdAt = {};
+      if (fromDate) where.createdAt.gte = new Date(fromDate);
+      if (toDate) where.createdAt.lte = new Date(toDate);
+    }
+
+    const [payouts, total] = await Promise.all([
+      prisma.payout.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limitNum
+      }),
+      prisma.payout.count({ where })
+    ]);
+
+    return {
+      payouts: payouts.map((p) => ({
+        id: p.id,
+        payoutNumber: p.payoutNumber,
+        amount: Number(p.amount),
+        bankName: p.bankName,
+        bankAccountNoMasked: maskBankAccount(p.bankAccountNo),
+        bankReferenceCode: p.bankReferenceCode || null,
+        rejectionReason: p.rejectionReason || null,
+        reconcileNote: p.reconcileNote || null,
+        status: p.status,
+        processedAt: p.processedAt ? p.processedAt.toISOString() : null,
+        createdAt: p.createdAt.toISOString()
+      })),
+      meta: {
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum) || 1
+      }
     };
   },
 

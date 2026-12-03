@@ -9,6 +9,7 @@ const router = Router();
 router.use(authenticate, requireVerifiedPartner);
 
 router.get('/summary', ledgerController.getFinancialSummary);
+router.get('/payouts', ledgerController.getPartnerPayouts);
 router.post('/payout', ledgerController.requestPayout);
 
 export const ledgerRoutes = router;

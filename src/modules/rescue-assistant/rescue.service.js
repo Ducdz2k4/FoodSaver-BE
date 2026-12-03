@@ -539,13 +539,35 @@ export const RescueService = {
     }
 
     const since = proposal.decidedAt || proposal.computedAt;
+    const nextProposal = await prisma.rescueProposal.findFirst({
+      where: {
+        listingId: proposal.listingId,
+        id: { not: proposal.id },
+        status: 'APPROVED',
+        decidedAt: { gt: since }
+      },
+      orderBy: { decidedAt: 'asc' },
+      select: { decidedAt: true }
+    });
+
+    const candidateEnds = [
+      nextProposal?.decidedAt,
+      proposal.listing.closedAt,
+      proposal.decisionAction === 'BOOST_VISIBILITY' ? proposal.listing.boostedUntil : null
+    ].filter(Boolean);
+    const until = candidateEnds.length > 0
+      ? new Date(Math.min(...candidateEnds.map((d) => new Date(d).getTime())))
+      : null;
+
+    const createdAtRange = until ? { gte: since, lt: until } : { gte: since };
+
     const [adjustments, ordersSince] = await Promise.all([
       prisma.listingInventoryAdjustment.findMany({
-        where: { listingId: proposal.listingId, createdAt: { gte: since } },
+        where: { listingId: proposal.listingId, createdAt: createdAtRange },
         orderBy: { createdAt: 'asc' }
       }),
       prisma.order.findMany({
-        where: { listingId: proposal.listingId, createdAt: { gte: since } }
+        where: { listingId: proposal.listingId, createdAt: createdAtRange }
       })
     ]);
 
@@ -594,6 +616,9 @@ export const RescueService = {
       proposalId: proposal.id,
       listingId: proposal.listingId,
       listingTitle: proposal.listing.title,
+      isForecastOnly: proposal.status !== 'APPROVED',
+      windowStart: since.toISOString(),
+      windowEnd: until ? until.toISOString() : null,
       decidedAt: proposal.decidedAt?.toISOString() || null,
       decisionAction: proposal.decisionAction,
       priceAtProposal: Number(proposal.currentPrice),
