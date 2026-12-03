@@ -162,7 +162,7 @@ export const ListingService = {
   /**
    * Lấy danh sách món ăn của đối tác đăng nhập
    */
-  async getPartnerListings(userId, { status, page = 1, limit = 20 } = {}) {
+  async getPartnerListings(userId, { status, search, blockReason, page = 1, limit = 20 } = {}) {
     const partnerProfile = await prisma.partnerProfile.findUnique({
       where: { userId }
     });
@@ -171,8 +171,8 @@ export const ListingService = {
       throw ApiError.forbidden('Chưa tìm thấy hồ sơ đối tác của bạn');
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 20;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (pageNum - 1) * limitNum;
 
     const where = {
@@ -181,6 +181,23 @@ export const ListingService = {
 
     if (status && status !== 'ALL') {
       where.status = status;
+    }
+
+    if (search && String(search).trim()) {
+      const q = String(search).trim();
+      where.OR = [
+        { title: { contains: q } },
+        { id: { contains: q } }
+      ];
+    }
+
+    if (blockReason === 'ADMIN_HIDDEN') {
+      where.hiddenByAdmin = true;
+    } else if (blockReason === 'SAFETY_SUSPENDED') {
+      where.safetySuspended = true;
+    } else if (blockReason === 'NONE') {
+      where.hiddenByAdmin = false;
+      where.safetySuspended = false;
     }
 
     const [listings, total] = await Promise.all([
@@ -202,9 +219,28 @@ export const ListingService = {
       prisma.listing.count({ where })
     ]);
 
+    const listingIds = listings.map((l) => l.id);
+    const reservedByListing = new Map();
+    if (listingIds.length > 0) {
+      const activeReservations = await prisma.order.groupBy({
+        by: ['listingId'],
+        where: {
+          listingId: { in: listingIds },
+          status: {
+            in: ['PENDING', 'AWAITING_PAYMENT', 'PAID', 'ACCEPTED', 'PREPARING', 'READY', 'HANDED_OVER']
+          }
+        },
+        _sum: { quantity: true }
+      });
+      for (const row of activeReservations) {
+        reservedByListing.set(row.listingId, row._sum.quantity || 0);
+      }
+    }
+
     return {
       listings: listings.map((l) => ({
         ...l,
+        reservedQuantity: reservedByListing.get(l.id) || 0,
         pickupStartTime: l.metadata?.pickupStartTimeStr || '18:00',
         pickupEndTime: l.metadata?.pickupEndTimeStr || '21:30'
       })),
@@ -232,7 +268,29 @@ export const ListingService = {
       throw ApiError.forbidden('Bạn không có quyền chỉnh sửa món ăn này');
     }
 
+    if (data.expectedVersion !== undefined && Number(data.expectedVersion) !== Number(listing.version)) {
+      throw ApiError.conflict('Dữ liệu lô món ăn đã thay đổi (có thể vừa có khách giữ chỗ). Vui lòng tải lại trước khi lưu.');
+    }
+
     const updateData = { ...data };
+    delete updateData.quantityDelta;
+    delete updateData.stockAdjustmentReason;
+    delete updateData.expectedVersion;
+
+    // Atomic stock adjustment (nhập thêm / thu hồi phần chưa giữ) without overwriting concurrent reservations
+    let adjustedAfterQty = listing.quantity;
+    let stockDelta = 0;
+    if (data.quantityDelta !== undefined && Number(data.quantityDelta) !== 0) {
+      stockDelta = Number(data.quantityDelta);
+      adjustedAfterQty = Number(listing.quantity) + stockDelta;
+      if (adjustedAfterQty < 0) {
+        throw ApiError.badRequest(`Không thể thu hồi vượt quá số phần khả dụng hiện tại (${listing.quantity} phần).`);
+      }
+      updateData.quantity = adjustedAfterQty;
+    } else if (data.quantity !== undefined && Number(data.quantity) !== Number(listing.quantity)) {
+      stockDelta = Number(data.quantity) - Number(listing.quantity);
+      adjustedAfterQty = Number(data.quantity);
+    }
 
     if (data.branchId) {
       const branch = await prisma.partnerBranch.findFirst({
@@ -298,16 +356,16 @@ export const ListingService = {
       });
     }
 
-    if (data.quantity !== undefined && Number(data.quantity) > Number(listing.quantity)) {
+    if (stockDelta !== 0) {
       await prisma.listingInventoryAdjustment.create({
         data: {
           listingId: id,
-          type: 'RESTOCK',
+          type: stockDelta > 0 ? 'RESTOCK' : 'RECLAIM',
           beforeQty: listing.quantity,
-          deltaQty: Number(data.quantity) - Number(listing.quantity),
-          afterQty: Number(data.quantity),
+          deltaQty: stockDelta,
+          afterQty: adjustedAfterQty,
           actorId: userId,
-          note: 'Đối tác bổ sung tồn kho'
+          note: data.stockAdjustmentReason || (stockDelta > 0 ? 'Đối tác nhập thêm tồn kho' : 'Đối tác thu hồi phần chưa giữ')
         }
       });
     }
@@ -393,6 +451,15 @@ export const ListingService = {
       }
       if (blocksAllSales(listing.partner)) {
         throw ApiError.forbidden('Cửa hàng đang bị tạm đình chỉ sau hậu kiểm, không thể mở bán lại.');
+      }
+      if (listing.partner.isOpen === false) {
+        throw ApiError.badRequest('Cửa hàng đang tạm đóng cửa. Vui lòng mở cửa quán trước khi mở bán lô.');
+      }
+      if (listing.status === 'EXPIRED' || new Date(listing.expiryAt) <= new Date()) {
+        throw ApiError.badRequest('Lô đã hết hạn dùng, không thể mở bán lại bằng nút nguồn. Vui lòng dùng Sửa hoặc Đăng lại.');
+      }
+      if (listing.quantity <= 0 || listing.status === 'SOLD_OUT') {
+        throw ApiError.badRequest('Lô đã hết hàng (tồn = 0), không thể mở bán lại bằng nút nguồn. Vui lòng nhập thêm tồn hoặc Đăng lại.');
       }
     }
 
