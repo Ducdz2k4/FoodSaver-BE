@@ -29,6 +29,7 @@ import { paymentRoutes } from '../modules/payments/payment.routes.js';
 import { ledgerRoutes } from '../modules/ledger/ledger.routes.js';
 import { adminPayoutRoutes } from '../modules/ledger/ledgerAdmin.routes.js';
 import { communicationRoutes } from '../modules/communication/communication.routes.js';
+import { telegramRoutes } from '../modules/telegram/telegram.routes.js';
 
 const router = Router();
 
@@ -60,8 +61,9 @@ router.use('/partner/finance', ledgerRoutes);
 // Order Communication (Chat & Call)
 router.use('/communication', communicationRoutes);
 
-// Notification routes
+// Notification & Telegram Webhook routes
 router.use('/notifications', notificationRoutes);
+router.use('/telegram', telegramRoutes);
 router.use('/favorites', favoriteRoutes);
 
 // Meal Planner domain routes

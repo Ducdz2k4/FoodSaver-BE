@@ -53,6 +53,7 @@
     "multer": "^2.4.0",
     "ngeohash": "^0.6.4",
     "nodemailer": "^10.0.14",
+    "qrcode": "^1.5.4",
     "socket.io": "^4.8.4",
     "zod": "^4.6.5"
   },

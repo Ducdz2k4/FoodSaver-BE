@@ -12,6 +12,7 @@ import { initSocket } from './config/socket.js';
 import { startExpirySweepWorker, stopExpirySweepWorker } from './workers/expirySweep.js';
 import { startPickupReminderWorker, stopPickupReminderWorker } from './workers/pickupReminderWorker.js';
 import { startPartnerWalletWorker, stopPartnerWalletWorker } from './workers/partnerWalletWorker.js';
+import { TelegramService } from './modules/telegram/telegram.service.js';
 
 let server;
 
@@ -39,6 +40,13 @@ const startServer = async () => {
   // Khởi động tiến trình nhắc giờ lấy hàng tự động (mỗi 60s)
   startPickupReminderWorker(60000);
   startPartnerWalletWorker();
+
+  // Tự động đăng ký Telegram Production Webhook nếu đã cấu hình đủ Token + HTTPS URL
+  if (env.telegram.botToken && env.telegram.webhookUrl?.startsWith('https://')) {
+    TelegramService.setupProductionWebhook()
+      .then((r) => console.log(`🤖 Telegram Webhook registered: ${r.url}`))
+      .catch((err) => console.warn('[Telegram] Auto setWebhook skipped:', err.message));
+  }
 
   const handleShutdown = async (signal) => {
     console.log(`\n[Server] Received ${signal}. Closing HTTP server and database gracefully...`);

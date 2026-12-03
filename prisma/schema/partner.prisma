@@ -52,6 +52,12 @@ model PartnerProfile {
   timezone           String             @default("Asia/Ho_Chi_Minh") @db.VarChar(50)
   defaultFloorRatio  Float              @default(0.5)
   defaultDiscountStep Decimal           @default(5000) @db.Decimal(12, 2)
+  telegramChatId        String?         @db.VarChar(64)
+  telegramChatTitle     String?         @db.VarChar(150)
+  telegramUsername      String?         @db.VarChar(100)
+  telegramConnectToken  String?         @unique @db.VarChar(64)
+  telegramConnectedAt   DateTime?
+  telegramNotifyEnabled Boolean         @default(true)
   metadata           Json?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt

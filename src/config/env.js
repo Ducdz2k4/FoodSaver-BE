@@ -57,6 +57,13 @@ export const env = {
   },
   google: {
     clientId: process.env.GOOGLE_CLIENT_ID || ''
+  },
+  telegram: {
+    botToken: process.env.TELEGRAM_BOT_TOKEN || '',
+    botUsername: process.env.TELEGRAM_BOT_USERNAME || '',
+    webhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET || '',
+    webhookUrl: process.env.TELEGRAM_WEBHOOK_URL || '',
+    frontendUrl: process.env.FRONTEND_URL || 'http://localhost:3000'
   }
 };
 
