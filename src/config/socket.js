@@ -45,6 +45,9 @@ export const initSocket = (httpServer) => {
     if (userId) {
       socket.join(`user:${userId}`);
     }
+    if (socket.user?.role === 'ADMIN' || socket.user?.role === 'SYS_ADMIN') {
+      socket.join('admin');
+    }
 
     // Join partner room
     socket.on('join_partner', (partnerId) => {
@@ -103,6 +106,12 @@ export const emitToUser = (userId, event, payload) => {
 export const emitToPartner = (partnerId, event, payload) => {
   if (io && partnerId) {
     io.to(`partner:${partnerId}`).emit(event, payload);
+  }
+};
+
+export const emitToAdmins = (event, payload) => {
+  if (io) {
+    io.to('admin').emit(event, payload);
   }
 };
 

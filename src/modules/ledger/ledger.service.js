@@ -4,6 +4,7 @@ import { COD_OFFSET, WALLET_RELEASE, WALLET_RELEASE_DELAY_MS, FINANCE_TX_OPTIONS
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
 import { AdminStatsService } from '../admin/admin.service.js';
+import { emitToAdmins, emitToPartner } from '../../config/socket.js';
 
 function maskBankAccount(accountNo) {
   if (!accountNo) return '';
@@ -591,6 +592,40 @@ export const LedgerService = {
       return { payout };
     }, FINANCE_TX_OPTIONS);
     if (outcome.error) throw ApiError.badRequest(outcome.error);
+
+    try {
+      const admins = await prisma.user.findMany({
+        where: { role: { in: ['ADMIN', 'SYS_ADMIN'] }, status: 'ACTIVE' },
+        select: { id: true }
+      });
+      if (admins.length > 0) {
+        const formattedAmount = Number(outcome.payout.amount).toLocaleString('vi-VN');
+        await prisma.notification.createMany({
+          data: admins.map((a) => ({
+            userId: a.id,
+            type: 'SYSTEM',
+            title: `Yêu cầu rút tiền mới: ${outcome.payout.payoutNumber}`,
+            message: `Đối tác vừa gửi yêu cầu rút ${formattedAmount}đ.`,
+            payload: {
+              payoutId: outcome.payout.id,
+              payoutNumber: outcome.payout.payoutNumber,
+              partnerId: outcome.payout.partnerId,
+              amount: Number(outcome.payout.amount)
+            }
+          }))
+        });
+      }
+      emitToAdmins('NEW_PAYOUT_REQUEST', {
+        payoutId: outcome.payout.id,
+        payoutNumber: outcome.payout.payoutNumber,
+        partnerId: outcome.payout.partnerId,
+        amount: Number(outcome.payout.amount),
+        status: outcome.payout.status
+      });
+    } catch (notifyErr) {
+      console.error('Failed to notify admins of new payout request:', notifyErr);
+    }
+
     return outcome.payout;
   },
 
@@ -965,10 +1000,20 @@ export const LedgerService = {
       }
     }).catch(() => {});
 
-    return {
+    const result = {
       ...updated,
       amount: Number(updated.amount)
     };
+    const payoutEvent = {
+      payoutId: result.id,
+      payoutNumber: result.payoutNumber,
+      partnerId: result.partnerId,
+      amount: result.amount,
+      status: result.status
+    };
+    emitToPartner(result.partnerId, 'PAYOUT_STATUS_UPDATED', payoutEvent);
+    emitToAdmins('PAYOUT_STATUS_UPDATED', payoutEvent);
+    return result;
   },
 
   /**
@@ -1014,7 +1059,17 @@ export const LedgerService = {
       }
     }).catch(() => {});
 
-    return { ...updated, amount: Number(updated.amount) };
+    const result = { ...updated, amount: Number(updated.amount) };
+    const payoutEvent = {
+      payoutId: result.id,
+      payoutNumber: result.payoutNumber,
+      partnerId: result.partnerId,
+      amount: result.amount,
+      status: result.status
+    };
+    emitToPartner(result.partnerId, 'PAYOUT_STATUS_UPDATED', payoutEvent);
+    emitToAdmins('PAYOUT_STATUS_UPDATED', payoutEvent);
+    return result;
   },
 
   /**
@@ -1163,7 +1218,17 @@ export const LedgerService = {
         }
       }).catch(() => {});
 
-      return { ...updated, amount: Number(updated.amount) };
+      const result = { ...updated, amount: Number(updated.amount) };
+      const payoutEvent = {
+        payoutId: result.id,
+        payoutNumber: result.payoutNumber,
+        partnerId: result.partnerId,
+        amount: result.amount,
+        status: result.status
+      };
+      emitToPartner(result.partnerId, 'PAYOUT_STATUS_UPDATED', payoutEvent);
+      emitToAdmins('PAYOUT_STATUS_UPDATED', payoutEvent);
+      return result;
     }).catch((err) => {
       if (err.code === 'P2002' && String(err.meta?.target).includes('idempotencyKey')) {
         throw ApiError.conflict('Mã ngân hàng đã được sử dụng để hoàn tất một yêu cầu rút khác.');
@@ -1285,7 +1350,17 @@ export const LedgerService = {
         }
       }).catch(() => {});
 
-      return { ...updated, amount: Number(updated.amount) };
+      const result = { ...updated, amount: Number(updated.amount) };
+      const payoutEvent = {
+        payoutId: result.id,
+        payoutNumber: result.payoutNumber,
+        partnerId: result.partnerId,
+        amount: result.amount,
+        status: result.status
+      };
+      emitToPartner(result.partnerId, 'PAYOUT_STATUS_UPDATED', payoutEvent);
+      emitToAdmins('PAYOUT_STATUS_UPDATED', payoutEvent);
+      return result;
     }, FINANCE_TX_OPTIONS);
   }
 };

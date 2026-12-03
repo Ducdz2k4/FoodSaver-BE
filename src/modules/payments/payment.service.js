@@ -1,7 +1,7 @@
 import { prisma } from '../../config/database.js';
 import { ApiError } from '../../shared/utils/apiError.js';
 import { LedgerService } from '../ledger/ledger.service.js';
-import { emitToUser, emitToPartner } from '../../config/socket.js';
+import { emitToUser, emitToPartner, emitToAdmins } from '../../config/socket.js';
 import { TelegramService } from '../telegram/telegram.service.js';
 
 export const PaymentService = {
@@ -43,12 +43,102 @@ export const PaymentService = {
     const gateway = String(data.gateway || data.receiver_bank_name || 'BIDV');
     const accountNumber = String(data.accountNumber || data.receiver_account || '');
 
-    // Nếu là giao dịch tiền ra ("out"): kiểm tra xem có khớp lệnh rút tiền nào của đối tác không
+    // Nếu là giao dịch tiền ra ("out"): đối soát với lệnh rút tiền (Payout) của đối tác
     if (type === 'out') {
       console.log(`[xGate/Banking Webhook] Giao dịch tiền ra (Chi tiền: ${amount}đ) - ID: ${txId}`);
+      const existingTx = await prisma.bankTransaction.findUnique({ where: { externalId: txId } });
+      if (existingTx?.matchStatus === 'PROCESSED') {
+        return {
+          success: true,
+          duplicate: true,
+          message: 'Giao dịch tiền ra đã được đối soát trước đó.',
+          type: 'out',
+          amount,
+          txId
+        };
+      }
+
+      // Tìm Payout khớp theo mã PO... trong nội dung chuyển khoản hoặc theo số tiền + STK
+      const poMatch = contentStr.match(/\bPO\d{8,12}\b/i);
+      let matchedPayout = null;
+      if (poMatch) {
+        matchedPayout = await prisma.payout.findUnique({
+          where: { payoutNumber: poMatch[0].toUpperCase() }
+        });
+      }
+      if (!matchedPayout) {
+        const legacyMatch = contentStr.match(/\bRUT TIEN FS\s+([0-9A-F]{8})\b/i);
+        if (legacyMatch) {
+          const candidates = await prisma.payout.findMany({
+            where: { id: { startsWith: legacyMatch[1].toLowerCase() } },
+            take: 2
+          });
+          if (candidates.length === 1) matchedPayout = candidates[0];
+        }
+      }
+      if (!matchedPayout && amount > 0) {
+        const openCandidates = await prisma.payout.findMany({
+          where: {
+            status: { in: ['REQUESTED', 'PROCESSING', 'RECONCILING'] },
+            amount,
+            ...(accountNumber ? { bankAccountNo: accountNumber } : {})
+          },
+          take: 2
+        });
+        if (openCandidates.length === 1) matchedPayout = openCandidates[0];
+      }
+
+      await prisma.bankTransaction.upsert({
+        where: { externalId: txId },
+        update: {
+          content: contentStr || 'Chi tiền xGate',
+          receiverAccount: accountNumber || null,
+          receiverBank: gateway || null,
+          ...(matchedPayout ? { matchedEntityType: 'PAYOUT', matchedEntityId: matchedPayout.id, matchStatus: 'MATCHED' } : {})
+        },
+        create: {
+          externalId: txId,
+          direction: 'OUT',
+          amount,
+          content: contentStr || 'Chi tiền xGate',
+          receiverAccount: accountNumber || null,
+          receiverBank: gateway || null,
+          transactionDate: data.transactionDate ? new Date(data.transactionDate) : new Date(),
+          matchStatus: matchedPayout ? 'MATCHED' : 'UNMATCHED',
+          matchedEntityType: matchedPayout ? 'PAYOUT' : null,
+          matchedEntityId: matchedPayout ? matchedPayout.id : null
+        }
+      });
+
+      if (matchedPayout && Number(matchedPayout.amount) === amount && matchedPayout.status !== 'COMPLETED' && matchedPayout.status !== 'REJECTED') {
+        let currentPayout = matchedPayout;
+        if (currentPayout.status === 'REQUESTED') {
+          currentPayout = await LedgerService.processPayout('SYSTEM_XGATE_WEBHOOK', currentPayout.id, {
+            expectedVersion: currentPayout.version
+          });
+        }
+        const completed = await LedgerService.completePayout('SYSTEM_XGATE_WEBHOOK', currentPayout.id, {
+          bankReferenceCode: txId,
+          transferEvidence: contentStr || `Khớp tự động qua xGate Webhook (${txId})`,
+          expectedVersion: currentPayout.version
+        });
+
+        return {
+          success: true,
+          matched: true,
+          type: 'out',
+          payoutId: completed.id,
+          payoutNumber: completed.payoutNumber,
+          status: completed.status,
+          amount,
+          txId
+        };
+      }
+
       return {
         success: true,
-        message: 'Giao dịch tiền ra đã được ghi nhận vào hệ thống.',
+        matched: false,
+        message: 'Giao dịch tiền ra đã được ghi nhận vào sổ ngân hàng để đối soát.',
         type: 'out',
         amount,
         txId
@@ -242,7 +332,7 @@ export const PaymentService = {
         where: { id: order.id },
         data: {
           paymentStatus: 'PAID',
-          status: order.status === 'PENDING' ? 'PAID' : order.status
+          status: ['PENDING', 'AWAITING_PAYMENT'].includes(order.status) ? 'PAID' : order.status
         },
         include: { listing: { select: { partnerId: true } } }
       });
