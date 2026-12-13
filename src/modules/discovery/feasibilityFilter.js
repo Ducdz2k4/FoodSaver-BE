@@ -1,5 +1,6 @@
 import { computePickupFeasibility } from './timeWindow.js';
 import { blocksAllSales } from '../../shared/utils/partnerSales.js';
+import { scoreListingSearch } from './searchMatcher.js';
 
 export const AREA_CENTERS = {
   lien_chieu: { key: 'lien_chieu', label: 'Hòa Khánh · Liên Chiểu', lat: 16.052, lng: 108.1615 },
@@ -101,10 +102,13 @@ export function evaluateListingFeasibility(listing, filters = {}) {
   if (filters.urgentOnly && listing.status !== 'EXPIRING_SOON') {
     reasons.push('NOT_URGENT');
   }
+  let searchScore = 0;
+  let searchMatchType = 'NONE';
   if (filters.search && filters.search.trim()) {
-    const q = filters.search.trim().toLowerCase();
-    const hay = `${listing.title} ${listing.description || ''} ${partner?.businessName || ''}`.toLowerCase();
-    if (!hay.includes(q)) {
+    const match = scoreListingSearch(listing, filters.search);
+    searchScore = match.score;
+    searchMatchType = match.matchType;
+    if (!match.matched) {
       reasons.push('SEARCH_MISMATCH');
     }
   }
@@ -197,7 +201,9 @@ export function evaluateListingFeasibility(listing, filters = {}) {
     totalPayable,
     requestedQty,
     allergenStatus,
-    pickupCheck
+    pickupCheck,
+    searchScore,
+    searchMatchType
   };
 }
 

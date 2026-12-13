@@ -4,8 +4,10 @@ import { prisma } from '../../config/database.js';
 import { openPartnerSalesWhere } from '../../shared/utils/partnerSales.js';
 import {
   resolveLocationContext,
-  filterCandidatesWithDiagnostics
+  filterCandidatesWithDiagnostics,
+  calculateUnroundedDistanceKm
 } from './feasibilityFilter.js';
+import { buildSearchSuggestions } from './searchMatcher.js';
 import {
   scoreListingComponents,
   rankAndDiversify
@@ -97,7 +99,8 @@ export const DiscoveryService = {
       ]
     };
 
-    if (locationCtx.hasOrigin && radiusKm <= 20) {
+    const hasSearchQuery = Boolean(params.search && String(params.search).trim());
+    if (locationCtx.hasOrigin && radiusKm <= 20 && !hasSearchQuery) {
       const precision = radiusKm <= 1 ? 6 : radiusKm <= 5 ? 5 : 4;
       const centerHash = ngeohash.encode(locationCtx.lat, locationCtx.lng, precision);
       const cells = [centerHash, ...ngeohash.neighbors(centerHash)];
@@ -195,6 +198,14 @@ export const DiscoveryService = {
       );
       const applyCommercialRules = !['A_EXPIRY', 'B_TIME_DIST'].includes(variant);
       orderedItems = rankAndDiversify(scored, { variant, now, applyCommercialRules });
+      if (hasSearchQuery) {
+        orderedItems.sort((a, b) => {
+          const sa = a.evalResult?.searchScore || 0;
+          const sb = b.evalResult?.searchScore || 0;
+          if (sb !== sa) return sb - sa;
+          return (b.score || 0) - (a.score || 0);
+        });
+      }
     } else {
       // Explicit deterministic sort modes (NO commercial promotion applied!)
       orderedItems = eligible.map((cand) => ({
@@ -366,6 +377,105 @@ export const DiscoveryService = {
         totalPages
       }
     };
+  },
+
+  /**
+   * Live autocomplete search suggestions (keywords, categories, and near-match listings).
+   */
+  async getSuggestions(params = {}) {
+    const now = new Date();
+    const rawQuery = String(params.q || params.search || '').trim();
+    const limitListings = Math.min(12, Math.max(1, parseInt(params.limit, 10) || 6));
+    const locationCtx = resolveLocationContext({
+      lat: params.lat,
+      lng: params.lng,
+      areaKey: params.areaKey
+    });
+
+    const rawCandidates = await prisma.listing.findMany({
+      where: {
+        status: { in: ['AVAILABLE', 'EXPIRING_SOON'] },
+        expiryAt: { gt: now },
+        quantity: { gt: 0 },
+        hiddenByAdmin: false,
+        safetySuspended: false,
+        partner: openPartnerSalesWhere(),
+        AND: [
+          {
+            OR: [
+              { branchId: null },
+              { branch: { isOpen: true, isActive: true } }
+            ]
+          }
+        ]
+      },
+      include: {
+        branch: {
+          select: {
+            id: true,
+            branchName: true,
+            address: true,
+            isOpen: true,
+            isActive: true
+          }
+        },
+        partner: {
+          select: {
+            id: true,
+            businessName: true,
+            address: true
+          }
+        }
+      },
+      orderBy: [{ createdAt: 'desc' }],
+      take: 250
+    });
+
+    const mapped = rawCandidates.map((l) => {
+      const dist =
+        locationCtx.hasOrigin && l.lat != null && l.lng != null
+          ? Number(
+              calculateUnroundedDistanceKm(
+                locationCtx.lat,
+                locationCtx.lng,
+                Number(l.lat),
+                Number(l.lng)
+              ).toFixed(1)
+            )
+          : undefined;
+      const imgs = Array.isArray(l.imageUrls) && l.imageUrls.length > 0 ? l.imageUrls : DEFAULT_IMAGES;
+      return {
+        id: l.id,
+        title: l.title,
+        description: l.description,
+        category: l.category,
+        originalPrice: Number(l.originalPrice),
+        discountPrice: Number(l.discountPrice),
+        quantity: l.quantity,
+        unit: l.unit,
+        expiryAt: l.expiryAt,
+        pickupAddress: l.pickupAddress,
+        imageUrl: imgs[0],
+        partnerId: l.partnerId,
+        partnerName: l.branch?.branchName
+          ? `${l.partner?.businessName} (${l.branch.branchName})`
+          : l.partner?.businessName || 'Cửa hàng đối tác',
+        branchName: l.branch?.branchName || null,
+        partner: l.partner,
+        branch: l.branch,
+        distanceKm: dist
+      };
+    });
+
+    const suggestions = buildSearchSuggestions(mapped, rawQuery, {
+      limitListings,
+      limitKeywords: 6
+    });
+
+    // Strip internal partner/branch objects from returned listing previews
+    suggestions.listings = suggestions.listings.map(({ partner: _p, branch: _b, description: _d, ...rest }) => rest);
+
+    return suggestions;
   },
 
   /**

@@ -11,6 +11,14 @@ export const DiscoveryController = {
     });
   }),
 
+  getSuggestions: asyncHandler(async (req, res) => {
+    const result = await DiscoveryService.getSuggestions(req.query);
+    return ApiResponse.success(res, {
+      message: 'Lấy gợi ý tìm kiếm thành công',
+      data: result
+    });
+  }),
+
   recordEvents: asyncHandler(async (req, res) => {
     const result = await DiscoveryService.recordEvents({
       ...req.body,
