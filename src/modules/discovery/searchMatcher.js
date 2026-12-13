@@ -187,19 +187,38 @@ function tokenMatchesWordList(token, words) {
   return { hit: false, exact: false };
 }
 
+function hasPhraseMatch(haystackNorm, phraseNorm) {
+  if (!haystackNorm || !phraseNorm) return false;
+  if (phraseNorm.length <= 3 && !phraseNorm.includes(' ')) {
+    const paddedHay = ` ${haystackNorm} `;
+    return paddedHay.includes(` ${phraseNorm} `);
+  }
+  return haystackNorm.includes(phraseNorm);
+}
+
 /**
  * Score a listing against a user search query.
  * Supports:
  * - Vietnamese diacritic-insensitive matching ("banh mi" <-> "Bánh Mì")
+ * - Accent-exact priority ("cá" ranks "Cá Hồi / Cá Biển" above "Cà Rốt / Cà Chua")
+ * - Word-boundary matching for short syllables ("ca" won't match "cận date" or "cam")
  * - Multi-word non-contiguous token matching ("com ca" <-> "Tô Cơm Salad Cá Hồi")
  * - Fuzzy typo tolerance ("suc xich" <-> "Xúc Xích", "piza" <-> "Pizza")
  * - Semantic synonym & category expansion ("hai san", "do uong", "thit")
  */
 export function scoreListingSearch(listing, rawQuery) {
-  const normQ = normalizeVietnamese(rawQuery);
+  const rawLower = String(rawQuery || '').trim().toLowerCase();
+  const normQ = normalizeVietnamese(rawLower);
   if (!normQ) {
     return { matched: true, score: 1, matchType: 'NONE' };
   }
+
+  const titleRawLower = String(listing.title || '').toLowerCase();
+  const hasAccents = rawLower !== normQ;
+  const accentBonus =
+    hasAccents && (` ${titleRawLower} `.includes(` ${rawLower} `) || titleRawLower.includes(rawLower))
+      ? 12
+      : 0;
 
   const titleNorm = normalizeVietnamese(listing.title || '');
   const descNorm = normalizeVietnamese(listing.description || '');
@@ -214,9 +233,13 @@ export function scoreListingSearch(listing, rawQuery) {
   const qTokens = tokenizeNormalized(normQ);
 
   // 1. Direct normalized phrase in title (highest priority)
-  if (titleNorm.includes(normQ)) {
-    const isPrefix = titleNorm.startsWith(normQ);
-    return { matched: true, score: isPrefix ? 100 : 92, matchType: isPrefix ? 'PREFIX_TITLE' : 'EXACT_TITLE' };
+  if (hasPhraseMatch(titleNorm, normQ)) {
+    const isPrefix = titleNorm.startsWith(`${normQ} `) || titleNorm === normQ;
+    return {
+      matched: true,
+      score: (isPrefix ? 100 : 92) + accentBonus,
+      matchType: isPrefix ? 'PREFIX_TITLE' : 'EXACT_TITLE'
+    };
   }
 
   // 2. All query tokens match title words (exact or prefix)
@@ -231,16 +254,16 @@ export function scoreListingSearch(listing, rawQuery) {
       }
     }
     if (exactTitleHits === qTokens.length) {
-      return { matched: true, score: 86, matchType: 'TOKEN_TITLE' };
+      return { matched: true, score: 86 + accentBonus, matchType: 'TOKEN_TITLE' };
     }
     if (exactTitleHits + fuzzyTitleHits === qTokens.length) {
-      return { matched: true, score: 78, matchType: 'FUZZY' };
+      return { matched: true, score: 78 + accentBonus, matchType: 'FUZZY' };
     }
   }
 
   // 3. Direct normalized phrase in description / partner / branch / address
-  if (fullHay.includes(normQ)) {
-    return { matched: true, score: 74, matchType: 'EXACT_DESC' };
+  if (hasPhraseMatch(fullHay, normQ)) {
+    return { matched: true, score: 74 + accentBonus, matchType: 'EXACT_DESC' };
   }
 
   // 4. All query tokens match anywhere in haystack (with fuzzy tolerance)
